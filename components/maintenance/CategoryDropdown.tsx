@@ -2,6 +2,8 @@ import React, { useState } from 'react';
 import { Modal, StyleSheet, TouchableOpacity, View, Text, FlatList } from 'react-native';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 
+import { useAppTheme } from '@/hooks/use-app-theme';
+
 interface Option {
   label: string;
   value: string;
@@ -16,6 +18,7 @@ interface CategoryDropdownProps {
 }
 
 export function CategoryDropdown({ value, onSelect, options, placeholder = 'Select category' }: CategoryDropdownProps) {
+  const t = useAppTheme();
   const [visible, setVisible] = useState(false);
   const selected = options.find((opt) => opt.value === value);
 
@@ -26,35 +29,44 @@ export function CategoryDropdown({ value, onSelect, options, placeholder = 'Sele
 
   return (
     <>
-      <TouchableOpacity style={styles.field} onPress={() => setVisible(true)}>
+      <TouchableOpacity
+        style={[styles.field, { backgroundColor: t.subtle, borderColor: t.border }]}
+        onPress={() => setVisible(true)}
+        accessibilityRole="button"
+        accessibilityLabel={`Category: ${selected ? selected.label : placeholder}`}>
         <View style={styles.fieldInner}>
           {selected?.icon ? (
-            <MaterialCommunityIcons name={selected.icon as any} size={18} color="#2563eb" style={{ marginRight: 8 }} />
+            <MaterialCommunityIcons name={selected.icon as any} size={18} color={t.text} style={{ marginRight: 8 }} />
           ) : null}
-          <Text style={[styles.valueText, { color: selected ? '#111827' : '#9ca3af' }]}>
+          <Text style={[styles.valueText, { color: selected ? t.text : t.textSecondary }]}>
             {selected ? selected.label : placeholder}
           </Text>
         </View>
-        <MaterialCommunityIcons name="chevron-down" size={20} color="#6b7280" />
+        <MaterialCommunityIcons name="chevron-down" size={20} color={t.textSecondary} />
       </TouchableOpacity>
 
-      <Modal transparent visible={visible} animationType="fade">
+      <Modal transparent visible={visible} animationType="fade" onRequestClose={() => setVisible(false)}>
         <TouchableOpacity style={styles.modalBackdrop} activeOpacity={1} onPress={() => setVisible(false)}>
-          <View style={styles.modalCard}>
+          <View style={[styles.modalCard, { backgroundColor: t.card }]}>
             <FlatList
               data={options}
               keyExtractor={(item) => item.value}
-              ItemSeparatorComponent={() => <View style={styles.separator} />}
+              ItemSeparatorComponent={() => <View style={[styles.separator, { backgroundColor: t.border }]} />}
               renderItem={({ item }) => (
                 <TouchableOpacity style={styles.optionRow} onPress={() => handleSelect(item)}>
                   <View style={styles.optionLeft}>
                     {item.icon ? (
-                      <MaterialCommunityIcons name={item.icon as any} size={20} color="#2563eb" style={{ marginRight: 12 }} />
+                      <MaterialCommunityIcons
+                        name={item.icon as any}
+                        size={20}
+                        color={t.textSecondary}
+                        style={{ marginRight: 12 }}
+                      />
                     ) : null}
-                    <Text style={styles.optionLabel}>{item.label}</Text>
+                    <Text style={[styles.optionLabel, { color: t.text }]}>{item.label}</Text>
                   </View>
                   {item.value === value ? (
-                    <MaterialCommunityIcons name="check" size={18} color="#22c55e" />
+                    <MaterialCommunityIcons name="check" size={18} color={t.accent} />
                   ) : null}
                 </TouchableOpacity>
               )}
@@ -69,11 +81,10 @@ export function CategoryDropdown({ value, onSelect, options, placeholder = 'Sele
 const styles = StyleSheet.create({
   field: {
     borderWidth: 1,
-    borderColor: '#d1d5db',
     borderRadius: 12,
     paddingHorizontal: 16,
     paddingVertical: 12,
-    backgroundColor: '#fff',
+    minHeight: 48,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
@@ -88,12 +99,11 @@ const styles = StyleSheet.create({
   },
   modalBackdrop: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.3)',
+    backgroundColor: 'rgba(0,0,0,0.4)',
     justifyContent: 'center',
     padding: 24,
   },
   modalCard: {
-    backgroundColor: '#fff',
     borderRadius: 16,
     padding: 12,
     maxHeight: '70%',
@@ -103,6 +113,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingVertical: 12,
+    minHeight: 48,
   },
   optionLeft: {
     flexDirection: 'row',
@@ -110,14 +121,11 @@ const styles = StyleSheet.create({
   },
   optionLabel: {
     fontSize: 16,
-    color: '#111827',
     fontWeight: '500',
   },
   separator: {
-    height: 1,
-    backgroundColor: '#f3f4f6',
+    height: StyleSheet.hairlineWidth,
   },
 });
 
 export default CategoryDropdown;
-

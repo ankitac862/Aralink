@@ -1,14 +1,15 @@
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   View,
   FlatList,
   TextInput,
   TouchableOpacity,
   StyleSheet,
-  SafeAreaView,
   KeyboardAvoidingView,
+  Keyboard,
   Platform,
   ActivityIndicator,
+  Alert,
 } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -16,322 +17,307 @@ import { MaterialCommunityIcons } from '@expo/vector-icons';
 
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
-import { useColorScheme } from '@/hooks/use-color-scheme';
+import { ChatHeader, EmptyState, formatDayLabel, useChatColors } from '@/components/messaging/chat-ui';
 import { useAuthStore } from '@/store/authStore';
+import { useUnreadMessagesStore } from '@/store/unreadMessagesStore';
 import messageService, { Message } from '@/services/messageService';
 import { supabase } from '@/lib/supabase';
 
+type ListItem =
+  | { type: 'day'; key: string; label: string }
+  | { type: 'message'; key: string; message: Message; isOwn: boolean; groupedWithPrev: boolean; groupedWithNext: boolean };
+
+const GROUP_WINDOW_MS = 5 * 60 * 1000;
+
+const dayKey = (iso: string) => {
+  const d = new Date(iso);
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+};
+
 export default function ChatScreen() {
-  const { id: conversationId } = useLocalSearchParams();
+  const { id } = useLocalSearchParams();
+  const conversationId = Array.isArray(id) ? id[0] : id;
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const colorScheme = useColorScheme();
+  const c = useChatColors();
   const { user } = useAuthStore();
+  const userId = user?.id;
 
   const [messages, setMessages] = useState<Message[]>([]);
   const [text, setText] = useState('');
   const [loading, setLoading] = useState(true);
   const [sending, setSending] = useState(false);
-  const [conversationName, setConversationName] = useState('');
-  const [subscription, setSubscription] = useState<any>(null);
-  const flatListRef = useRef<FlatList>(null);
-  const userId = user?.id;
+  const [counterpart, setCounterpart] = useState<{ name: string; avatarUrl?: string }>({ name: '' });
+  const [propertyLabel, setPropertyLabel] = useState('');
+  const [keyboardVisible, setKeyboardVisible] = useState(false);
+  const flatListRef = useRef<FlatList<ListItem>>(null);
 
-  const isDark = colorScheme === 'dark';
-  const bgColor = isDark ? '#0B0B0C' : '#F2F2F4';
-  const cardBgColor = isDark ? '#1A1B1E' : '#FFFFFF';
-  const textPrimaryColor = isDark ? '#FFFFFF' : '#111315';
-  const textSecondaryColor = isDark ? '#9BA1A6' : '#6E7377';
-  const borderColor = isDark ? '#26282C' : '#E5E5E7';
-  const primaryColor = isDark ? '#FFFFFF' : '#111315';
-  const onPrimaryColor = isDark ? '#0B0B0C' : '#FFFFFF';
-  const inputBgColor = isDark ? '#1A1B1E' : '#FFFFFF';
-
+  // Drop the home-indicator inset while the keyboard covers it.
   useEffect(() => {
-    if (conversationId) {
-      loadConversationAndMessages();
-    }
-  }, [conversationId, userId]);
+    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+    const show = Keyboard.addListener(showEvent, () => setKeyboardVisible(true));
+    const hide = Keyboard.addListener(hideEvent, () => setKeyboardVisible(false));
+    return () => {
+      show.remove();
+      hide.remove();
+    };
+  }, []);
 
-  const loadConversationAndMessages = async () => {
-    try {
-      setLoading(true);
-
-      const messageData = await messageService.getMessages(
-        conversationId as string
+  const addMessage = (incoming: Message) => {
+    setMessages((prev) => {
+      if (prev.some((m) => m.id === incoming.id)) return prev;
+      return [...prev, incoming].sort(
+        (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
       );
-      setMessages(messageData);
-
-      const { data: convData } = await supabase
-        .from('conversations')
-        .select('*')
-        .eq('id', conversationId)
-        .single();
-
-      if (convData) {
-        const displayName =
-          convData.tenant_name === 'You'
-            ? convData.landlord_name
-            : convData.tenant_name;
-        setConversationName(displayName);
-
-        await messageService.markAllAsRead(conversationId as string);
-      }
-
-      const sub = messageService.subscribeToMessages(
-        conversationId as string,
-        (newMessage) => {
-          console.log('📨 New message received via subscription:', newMessage);
-          
-          // Prevent duplicates: Check if message already exists
-          setMessages((prev) => {
-            // Check if this message already exists (by ID or by matching content/sender/time)
-            const exists = prev.some(msg => 
-              msg.id === newMessage.id || 
-              (msg.text === newMessage.text && 
-               msg.sender_id === newMessage.sender_id &&
-               Math.abs(new Date(msg.created_at).getTime() - new Date(newMessage.created_at).getTime()) < 2000)
-            );
-            
-            if (exists) {
-              console.log('⚠️ Message already exists, skipping duplicate');
-              // Replace optimistic message with real one
-              return prev.map(msg => 
-                (msg.text === newMessage.text && msg.sender_id === newMessage.sender_id)
-                  ? newMessage 
-                  : msg
-              );
-            }
-            
-            console.log('✅ Adding new message to list');
-            return [...prev, newMessage];
-          });
-          
-          flatListRef.current?.scrollToEnd({ animated: true });
-
-          if (newMessage.sender_id !== userId && !newMessage.is_read) {
-            messageService.markMessageAsRead(newMessage.id);
-          }
-        }
-      );
-
-      setSubscription(sub);
-
-      setTimeout(() => {
-        flatListRef.current?.scrollToEnd({ animated: false });
-      }, 100);
-    } catch (error) {
-      console.error('Error loading conversation:', error);
-    } finally {
-      setLoading(false);
-    }
+    });
   };
 
   useEffect(() => {
-    return () => {
-      if (subscription) {
-        messageService.unsubscribe(subscription);
+    if (!conversationId) return;
+    let cancelled = false;
+
+    const load = async () => {
+      try {
+        setLoading(true);
+        const [messageData, { data: conv }] = await Promise.all([
+          messageService.getMessages(conversationId),
+          supabase.from('conversations').select('*').eq('id', conversationId).single(),
+        ]);
+        if (cancelled) return;
+        setMessages(messageData);
+
+        if (conv) {
+          const isTenant = userId === conv.tenant_id;
+          const otherId = isTenant ? conv.landlord_id || conv.manager_id : conv.tenant_id;
+          setCounterpart({
+            name: isTenant ? conv.landlord_name || conv.manager_name || 'Landlord' : conv.tenant_name || 'Tenant',
+          });
+
+          const [{ data: profile }, { data: property }] = await Promise.all([
+            otherId
+              ? supabase.from('profiles').select('avatar_url').eq('id', otherId).maybeSingle()
+              : Promise.resolve({ data: null }),
+            conv.property_id
+              ? supabase.from('properties').select('name, address1').eq('id', conv.property_id).maybeSingle()
+              : Promise.resolve({ data: null }),
+          ]);
+          if (cancelled) return;
+          if (profile?.avatar_url) setCounterpart((prev) => ({ ...prev, avatarUrl: profile.avatar_url }));
+          setPropertyLabel(property?.name || property?.address1 || '');
+
+          await messageService.markAllAsRead(conversationId);
+          useUnreadMessagesStore.getState().refresh();
+        }
+      } catch (error) {
+        console.error('Error loading conversation:', error);
+      } finally {
+        if (!cancelled) setLoading(false);
       }
     };
-  }, [subscription]);
+
+    load();
+
+    const sub = messageService.subscribeToMessages(conversationId, (newMessage) => {
+      addMessage(newMessage);
+      if (newMessage.sender_id !== userId && !newMessage.is_read) {
+        messageService
+          .markAllAsRead(conversationId)
+          .then(() => useUnreadMessagesStore.getState().refresh());
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      messageService.unsubscribe(sub);
+    };
+  }, [conversationId, userId]);
+
+  const items = useMemo<ListItem[]>(() => {
+    const result: ListItem[] = [];
+    messages.forEach((message, i) => {
+      const prev = messages[i - 1];
+      const next = messages[i + 1];
+      const time = new Date(message.created_at).getTime();
+      const newDay = !prev || dayKey(prev.created_at) !== dayKey(message.created_at);
+      if (newDay) {
+        result.push({ type: 'day', key: `day-${dayKey(message.created_at)}`, label: formatDayLabel(message.created_at) });
+      }
+      const groupedWithPrev =
+        !newDay &&
+        !!prev &&
+        prev.sender_id === message.sender_id &&
+        time - new Date(prev.created_at).getTime() < GROUP_WINDOW_MS;
+      const groupedWithNext =
+        !!next &&
+        next.sender_id === message.sender_id &&
+        dayKey(next.created_at) === dayKey(message.created_at) &&
+        new Date(next.created_at).getTime() - time < GROUP_WINDOW_MS;
+      result.push({
+        type: 'message',
+        key: message.id,
+        message,
+        isOwn: message.sender_id === userId,
+        groupedWithPrev,
+        groupedWithNext,
+      });
+    });
+    return result;
+  }, [messages, userId]);
 
   const handleSendMessage = async () => {
-    if (!text.trim() || !conversationId) return;
+    const trimmedText = text.trim();
+    if (!trimmedText || !conversationId || sending) return;
 
     try {
       setSending(true);
-      const trimmedText = text.trim();
       setText('');
-
-      // Send to database WITHOUT optimistic update
-      // The real-time subscription will add it when confirmed
-      const sentMessage = await messageService.sendMessage(
-        conversationId as string,
-        trimmedText
-      );
-
-      console.log('✅ Message sent:', sentMessage?.id);
-      
-      // Scroll to end
-      setTimeout(() => {
-        flatListRef.current?.scrollToEnd({ animated: true });
-      }, 100);
+      const sent = await messageService.sendMessage(conversationId, trimmedText);
+      // Show it immediately; the realtime event for the same id is ignored.
+      if (sent) addMessage(sent);
     } catch (error) {
       console.error('Error sending message:', error);
-      setText(text);
+      setText(trimmedText);
+      Alert.alert('Message not sent', 'Check your connection and try again.');
     } finally {
       setSending(false);
     }
   };
 
-  const renderMessage = ({ item }: { item: Message }) => {
-    const isOwn = item.sender_id === userId;
-    const messageTime = new Date(item.created_at).toLocaleTimeString([], {
-      hour: '2-digit',
-      minute: '2-digit',
-    });
+  const renderItem = ({ item }: { item: ListItem }) => {
+    if (item.type === 'day') {
+      return (
+        <View style={styles.dayRow}>
+          <View style={[styles.dayPill, { backgroundColor: c.card }]}>
+            <ThemedText style={[styles.dayText, { color: c.textSecondary }]}>{item.label}</ThemedText>
+          </View>
+        </View>
+      );
+    }
+
+    const { message, isOwn, groupedWithPrev, groupedWithNext } = item;
+    const time = new Date(message.created_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    const big = 18;
+    const small = 6;
+    const bubbleShape = isOwn
+      ? {
+          borderTopRightRadius: groupedWithPrev ? small : big,
+          borderBottomRightRadius: groupedWithNext ? small : big,
+        }
+      : {
+          borderTopLeftRadius: groupedWithPrev ? small : big,
+          borderBottomLeftRadius: groupedWithNext ? small : big,
+        };
 
     return (
       <View
         style={[
-          styles.messageContainer,
-          isOwn ? styles.ownMessageContainer : styles.otherMessageContainer,
+          styles.messageRow,
+          isOwn ? styles.ownRow : styles.otherRow,
+          { marginTop: groupedWithPrev ? 2 : 10 },
         ]}>
         <View
           style={[
-            styles.messageBubble,
-            {
-              backgroundColor: isOwn ? primaryColor : cardBgColor,
-            },
+            styles.bubble,
+            bubbleShape,
+            isOwn
+              ? { backgroundColor: c.primary }
+              : { backgroundColor: c.card, borderColor: c.border, borderWidth: StyleSheet.hairlineWidth },
           ]}>
-          <ThemedText
-            style={[
-              styles.messageText,
-              {
-                color: isOwn ? onPrimaryColor : textPrimaryColor,
-              },
-            ]}>
-            {item.text}
+          <ThemedText selectable style={[styles.messageText, { color: isOwn ? c.onPrimary : c.textPrimary }]}>
+            {message.text}
           </ThemedText>
         </View>
-        <ThemedText style={[styles.timestamp, { color: textSecondaryColor }]}>
-          {messageTime}
-        </ThemedText>
+        {!groupedWithNext && (
+          <View style={[styles.metaRow, isOwn ? styles.ownMeta : styles.otherMeta]}>
+            <ThemedText style={[styles.metaText, { color: c.textSecondary }]}>{time}</ThemedText>
+            {isOwn && (
+              <MaterialCommunityIcons
+                name={message.is_read ? 'check-all' : 'check'}
+                size={14}
+                color={message.is_read ? c.unread : c.textSecondary}
+                accessibilityLabel={message.is_read ? 'Read' : 'Sent'}
+              />
+            )}
+          </View>
+        )}
       </View>
     );
   };
 
-  if (loading) {
-    return (
-      <ThemedView style={[styles.container, { backgroundColor: bgColor }]}>
-        <View
-          style={[
-            styles.header,
-            {
-              backgroundColor: cardBgColor,
-              borderBottomColor: borderColor,
-              paddingTop: 12,
-            },
-          ]}>
-          <TouchableOpacity
-            onPress={() => router.back()}
-            style={styles.backButton}>
-            <MaterialCommunityIcons
-              name="arrow-left"
-              size={24}
-              color={textPrimaryColor}
-            />
-          </TouchableOpacity>
-          <ThemedText style={[styles.headerTitle, { color: textPrimaryColor }]}>
-            Loading...
-          </ThemedText>
-        </View>
-        <View style={styles.centerContainer}>
-          <ActivityIndicator size="large" color={primaryColor} />
-        </View>
-      </ThemedView>
-    );
-  }
+  const canSend = text.trim().length > 0 && !sending;
 
   return (
-    <SafeAreaView style={[styles.container, { backgroundColor: bgColor }]}>
+    <ThemedView style={[styles.container, { backgroundColor: c.bg }]}>
+      <ChatHeader
+        title={loading && !counterpart.name ? 'Loading…' : counterpart.name}
+        subtitle={propertyLabel}
+        avatar={counterpart.name ? { name: counterpart.name, uri: counterpart.avatarUrl } : undefined}
+        onBack={() => router.back()}
+      />
+
       <KeyboardAvoidingView
         behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-        style={styles.flex}
-        keyboardVerticalOffset={Platform.OS === 'ios' ? 0 : 0}>
-        {/* Header - SafeAreaView handles top inset, so only add 12px padding */}
-        <View
-          style={[
-            styles.header,
-            {
-              backgroundColor: cardBgColor,
-              borderBottomColor: borderColor,
-              paddingTop: 12,
-            },
-          ]}>
-          <TouchableOpacity
-            onPress={() => router.back()}
-            style={styles.backButton}>
-            <MaterialCommunityIcons
-              name="arrow-left"
-              size={24}
-              color={textPrimaryColor}
-            />
-          </TouchableOpacity>
-          <ThemedText style={[styles.headerTitle, { color: textPrimaryColor }]}>
-            {conversationName}
-          </ThemedText>
-          <View style={styles.headerRight} />
-        </View>
-
-        {/* Messages List */}
-        <FlatList
-          ref={flatListRef}
-          data={messages}
-          renderItem={renderMessage}
-          keyExtractor={(item) => item.id}
-          contentContainerStyle={styles.messagesList}
-          onLayout={() => flatListRef.current?.scrollToEnd({ animated: false })}
-          ListEmptyComponent={
-            <View style={styles.emptyMessages}>
-              <MaterialCommunityIcons
-                name="message-outline"
-                size={48}
-                color={textSecondaryColor}
+        style={styles.flex}>
+        {loading ? (
+          <View style={styles.center}>
+            <ActivityIndicator size="large" color={c.primary} />
+          </View>
+        ) : (
+          <FlatList
+            ref={flatListRef}
+            data={items}
+            renderItem={renderItem}
+            keyExtractor={(item) => item.key}
+            contentContainerStyle={items.length === 0 ? styles.emptyContent : styles.messagesList}
+            keyboardDismissMode="interactive"
+            keyboardShouldPersistTaps="handled"
+            onContentSizeChange={() => flatListRef.current?.scrollToEnd({ animated: false })}
+            ListEmptyComponent={
+              <EmptyState
+                icon="hand-wave-outline"
+                title="Say hello"
+                message={counterpart.name ? `Send ${counterpart.name} your first message.` : 'Send the first message.'}
               />
-              <ThemedText style={[styles.emptyText, { color: textSecondaryColor }]}>
-                No messages yet. Start the conversation!
-              </ThemedText>
-            </View>
-          }
-        />
+            }
+          />
+        )}
 
-        {/* Input Area */}
         <View
           style={[
-            styles.inputContainer,
+            styles.composer,
             {
-              backgroundColor: inputBgColor,
-              borderTopColor: borderColor,
-              paddingBottom: insets.bottom + 8,
+              backgroundColor: c.bg,
+              borderTopColor: c.border,
+              paddingBottom: keyboardVisible ? 8 : Math.max(insets.bottom, 8),
             },
           ]}>
           <TextInput
-            style={[
-              styles.input,
-              {
-                color: textPrimaryColor,
-                borderColor: borderColor,
-                backgroundColor: isDark ? '#0B0B0C' : '#F2F2F4',
-              },
-            ]}
-            placeholder="Type a message..."
-            placeholderTextColor={textSecondaryColor}
+            style={[styles.input, { color: c.textPrimary, backgroundColor: c.card, borderColor: c.border }]}
+            placeholder="Message"
+            placeholderTextColor={c.textSecondary}
             value={text}
             onChangeText={setText}
             multiline
             maxLength={1000}
-            editable={!sending}
+            accessibilityLabel="Message"
           />
           <TouchableOpacity
             onPress={handleSendMessage}
-            disabled={!text.trim() || sending}
-            style={[
-              styles.sendButton,
-              {
-                backgroundColor:
-                  text.trim() && !sending ? primaryColor : borderColor,
-              },
-            ]}>
+            disabled={!canSend}
+            accessibilityRole="button"
+            accessibilityLabel="Send message"
+            accessibilityState={{ disabled: !canSend }}
+            style={[styles.sendButton, { backgroundColor: c.primary, opacity: canSend || sending ? 1 : 0.35 }]}>
             {sending ? (
-              <ActivityIndicator size="small" color={onPrimaryColor} />
+              <ActivityIndicator size="small" color={c.onPrimary} />
             ) : (
-              <MaterialCommunityIcons name="send" size={20} color={onPrimaryColor} />
+              <MaterialCommunityIcons name="arrow-up" size={22} color={c.onPrimary} />
             )}
           </TouchableOpacity>
         </View>
       </KeyboardAvoidingView>
-    </SafeAreaView>
+    </ThemedView>
   );
 }
 
@@ -342,90 +328,92 @@ const styles = StyleSheet.create({
   flex: {
     flex: 1,
   },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 12,
-    paddingBottom: 12,
-    borderBottomWidth: 1,
-    gap: 12,
-  },
-  backButton: {
-    padding: 8,
-  },
-  headerTitle: {
-    flex: 1,
-    fontSize: 18,
-    fontWeight: '600',
-  },
-  headerRight: {
-    width: 40,
-  },
-  centerContainer: {
+  center: {
     flex: 1,
     justifyContent: 'center',
     alignItems: 'center',
   },
   messagesList: {
     paddingHorizontal: 12,
-    paddingVertical: 16,
+    paddingTop: 4,
+    paddingBottom: 12,
   },
-  messageContainer: {
-    marginVertical: 6,
-    flexDirection: 'column',
+  emptyContent: {
+    flexGrow: 1,
   },
-  ownMessageContainer: {
-    alignItems: 'flex-end',
+  dayRow: {
+    alignItems: 'center',
+    marginTop: 16,
+    marginBottom: 4,
   },
-  otherMessageContainer: {
-    alignItems: 'flex-start',
-  },
-  messageBubble: {
-    maxWidth: '80%',
+  dayPill: {
     paddingHorizontal: 12,
-    paddingVertical: 8,
+    paddingVertical: 4,
     borderRadius: 12,
   },
-  messageText: {
-    fontSize: 15,
-  },
-  timestamp: {
+  dayText: {
     fontSize: 12,
-    marginTop: 4,
-    marginHorizontal: 12,
+    fontWeight: '600',
   },
-  emptyMessages: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    paddingVertical: 60,
+  messageRow: {
+    maxWidth: '80%',
   },
-  emptyText: {
-    fontSize: 14,
-    marginTop: 12,
-    textAlign: 'center',
-  },
-  inputContainer: {
-    flexDirection: 'row',
-    paddingHorizontal: 12,
-    paddingTop: 12,
+  ownRow: {
+    alignSelf: 'flex-end',
     alignItems: 'flex-end',
-    borderTopWidth: 1,
+  },
+  otherRow: {
+    alignSelf: 'flex-start',
+    alignItems: 'flex-start',
+  },
+  bubble: {
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+    borderRadius: 18,
+  },
+  messageText: {
+    fontSize: 16,
+    lineHeight: 22,
+  },
+  metaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    marginTop: 4,
+    paddingHorizontal: 4,
+  },
+  ownMeta: {
+    justifyContent: 'flex-end',
+  },
+  otherMeta: {
+    justifyContent: 'flex-start',
+  },
+  metaText: {
+    fontSize: 12,
+  },
+  composer: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    paddingHorizontal: 12,
+    paddingTop: 8,
+    borderTopWidth: StyleSheet.hairlineWidth,
     gap: 8,
   },
   input: {
     flex: 1,
-    borderWidth: 1,
-    borderRadius: 20,
+    minHeight: 44,
+    maxHeight: 120,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 22,
     paddingHorizontal: 16,
-    paddingVertical: 10,
-    maxHeight: 100,
-    fontSize: 15,
+    paddingTop: 12,
+    paddingBottom: 12,
+    fontSize: 16,
   },
   sendButton: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
+    width: 44,
+    height: 44,
+    borderRadius: 22,
     justifyContent: 'center',
     alignItems: 'center',
   },

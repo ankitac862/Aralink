@@ -261,6 +261,14 @@ class MessageService {
       const user = await this.getCurrentUser();
       if (!user) throw new Error('User not authenticated');
 
+      // Recipients can't UPDATE messages they didn't send (RLS), so a direct update
+      // silently changes nothing. The RPC marks only messages sent *to* the caller.
+      const { error: rpcError } = await supabase.rpc('mark_conversation_read', {
+        p_conversation_id: conversationId,
+      });
+      if (!rpcError) return;
+      if (rpcError.code !== 'PGRST202') throw rpcError; // PGRST202 = function not deployed yet
+
       const { error } = await supabase
         .from('messages')
         .update({

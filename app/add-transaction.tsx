@@ -196,8 +196,9 @@ export default function AddTransactionScreen() {
   }, [selectedUnit, availableSubunits, formData.subunitId]);
 
   // Auto-map the active tenant + lease for this exact property/unit/subunit,
-  // for any income transaction (not just rent — parking/garage/other income
-  // at an occupied slot should link the same way).
+  // for income AND expenses (e.g. a maintenance cost in an occupied room), so the
+  // transaction shows in that tenant's ledger. Only the landlord sees this tag —
+  // tenants have no access to transactions.
   //
   // Two distinct flows:
   // - From the Accounting screen (no tenantId param): re-resolve fully
@@ -208,7 +209,7 @@ export default function AddTransactionScreen() {
   const cameFromTenantScreen = !!params.tenantId;
   useEffect(() => {
     const autoMapTenant = async () => {
-      if (formData.type !== 'income' || !formData.propertyId) return;
+      if (!formData.propertyId) return;
 
       if (cameFromTenantScreen) {
         if (formData.leaseId) return;
@@ -259,7 +260,7 @@ export default function AddTransactionScreen() {
       // save the transaction with no tenant/lease link at all.
       let tenantId = formData.tenantId;
       let leaseId = formData.leaseId;
-      if (formData.type === 'income' && formData.propertyId && !cameFromTenantScreen) {
+      if (formData.propertyId && !cameFromTenantScreen) {
         const match = await resolveActiveTenantForSlot(
           formData.propertyId,
           formData.unitId || undefined,

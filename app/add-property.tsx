@@ -21,6 +21,7 @@ import AddressAutocomplete from '@/components/AddressAutocomplete';
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
 import { useColorScheme } from '@/hooks/use-color-scheme';
+import { createPropertyForLandlord, looksLikeEmail } from '@/lib/propertyManagers';
 import { uploadMultipleImages, STORAGE_BUCKETS } from '@/lib/supabase';
 import { StructuredAddress, EMPTY_ADDRESS } from '@/services/location-service';
 import { useAuthStore } from '@/store/authStore';
@@ -30,8 +31,10 @@ export default function AddPropertyScreen() {
   const colorScheme = useColorScheme();
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const { addProperty, properties } = usePropertyStore();
+  const { addProperty, properties, loadFromSupabase } = usePropertyStore();
   const { user } = useAuthStore();
+  // Property managers add a property for a registered landlord (name + email).
+  const isManager = user?.role === 'manager';
 
   const isDark = colorScheme === 'dark';
   const bgColor = isDark ? '#0B0B0C' : '#F2F2F4';
@@ -67,7 +70,8 @@ export default function AddPropertyScreen() {
     // Property details
     propertyType: 'single_unit' as 'single_unit' | 'multi_unit' | 'commercial' | 'parking',
     landlordName: user?.role === 'landlord' ? (user?.name || '') : '',
-    
+    landlordEmail: '', // managers only
+
     // Rental options (conditional)
     rentCompleteProperty: false,
     description: '',
@@ -182,6 +186,16 @@ export default function AddPropertyScreen() {
       Alert.alert('Error', 'Please enter the city, province/state, and postal code');
       return;
     }
+    if (isManager) {
+      if (!formData.landlordName.trim()) {
+        Alert.alert('Landlord needed', "Enter the landlord's name, as on their Aaralink account.");
+        return;
+      }
+      if (!looksLikeEmail(formData.landlordEmail)) {
+        Alert.alert('Landlord needed', "Enter the landlord's email address, as on their Aaralink account.");
+        return;
+      }
+    }
 
     setIsSubmitting(true);
     
@@ -209,9 +223,10 @@ export default function AddPropertyScreen() {
       // Build the full address (streetNumber + streetName)
       const fullStreetAddress = `${streetNum} ${streetName}`.trim();
 
-      // Duplicate check: same address1 + same propertyType is not allowed
+      // Duplicate check: same address1 + same propertyType is not allowed.
+      // Managers: the server checks against the landlord's own properties instead.
       const normalizedNew = fullStreetAddress.toLowerCase().replace(/\s+/g, ' ');
-      const duplicate = properties.find(
+      const duplicate = !isManager && properties.find(
         (p) =>
           p.address1.toLowerCase().replace(/\s+/g, ' ') === normalizedNew &&
           p.propertyType === formData.propertyType
@@ -233,6 +248,43 @@ export default function AddPropertyScreen() {
       const unitValue = manualAddressMode 
         ? manualAddress.unit 
         : (formData.address2 || structuredAddress.unit);
+
+      if (isManager) {
+        const isWholeRental = formData.propertyType !== 'multi_unit';
+        const { propertyId, wasExisting, error } = await createPropertyForLandlord({
+          landlordName: formData.landlordName,
+          landlordEmail: formData.landlordEmail,
+          property: {
+            address1: fullStreetAddress,
+            address2: unitValue || null,
+            city,
+            state: province,
+            zip_code: postalCode,
+            country,
+            property_type: formData.propertyType,
+            rent_complete_property: isWholeRental ? formData.rentCompleteProperty : null,
+            description: formData.description || null,
+            photos: uploadedPhotoUrls.length > 0 ? uploadedPhotoUrls : null,
+            parking_included: isWholeRental ? formData.parkingIncluded : null,
+            rent_amount: isWholeRental && formData.rentAmount ? parseFloat(formData.rentAmount) : null,
+            utilities: formData.utilities,
+          },
+        });
+        if (error || !propertyId) {
+          Alert.alert('Could not add property', error || 'Something went wrong. Please try again.');
+          return;
+        }
+        if (user?.id) await loadFromSupabase(user.id, true);
+        Alert.alert(
+          wasExisting ? 'Property linked' : 'Property Added',
+          wasExisting
+            ? "The landlord already had this property, so you're now linked to it as its manager. We let the landlord know."
+            : "The property was added to the landlord's account and you manage it. We let the landlord know.",
+          [{ text: 'View Property', onPress: () => router.replace(`/property-detail?id=${propertyId}` as any) }],
+          { cancelable: false }
+        );
+        return;
+      }
 
       // Pass the user ID to save to Supabase
       const savedPropertyId = await addProperty({
@@ -511,21 +563,57 @@ export default function AddPropertyScreen() {
             </View>
           </View>
 
-          {/* Landlord Name */}
-          <View style={styles.section}>
-            <View style={styles.inputGroup}>
+          {/* Landlord: optional name for landlords; required name + email for managers */}
+          {isManager ? (
+            <View style={styles.section}>
               <ThemedText style={[styles.label, { color: secondaryTextColor }]}>
-                Landlord Name (Optional)
+                The landlord needs an Aaralink landlord account. Enter the name and email they signed up with; the property is added to their account and you manage it.
               </ThemedText>
-              <TextInput
-                style={[styles.input, { backgroundColor: inputBgColor, borderColor, color: textColor }]}
-                placeholder="Enter landlord name"
-                placeholderTextColor={secondaryTextColor}
-                value={formData.landlordName}
-                onChangeText={(text) => setFormData(prev => ({ ...prev, landlordName: text }))}
-              />
+              <View style={styles.inputGroup}>
+                <ThemedText style={[styles.label, { color: secondaryTextColor }]}>Landlord name</ThemedText>
+                <TextInput
+                  style={[styles.input, { backgroundColor: inputBgColor, borderColor, color: textColor }]}
+                  placeholder="Landlord's full name"
+                  placeholderTextColor={secondaryTextColor}
+                  value={formData.landlordName}
+                  onChangeText={(text) => setFormData(prev => ({ ...prev, landlordName: text }))}
+                  autoCapitalize="words"
+                  autoCorrect={false}
+                  accessibilityLabel="Landlord name"
+                />
+              </View>
+              <View style={styles.inputGroup}>
+                <ThemedText style={[styles.label, { color: secondaryTextColor }]}>Landlord email</ThemedText>
+                <TextInput
+                  style={[styles.input, { backgroundColor: inputBgColor, borderColor, color: textColor }]}
+                  placeholder="landlord@example.com"
+                  placeholderTextColor={secondaryTextColor}
+                  value={formData.landlordEmail}
+                  onChangeText={(text) => setFormData(prev => ({ ...prev, landlordEmail: text }))}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  keyboardType="email-address"
+                  textContentType="emailAddress"
+                  accessibilityLabel="Landlord email"
+                />
+              </View>
             </View>
-          </View>
+          ) : (
+            <View style={styles.section}>
+              <View style={styles.inputGroup}>
+                <ThemedText style={[styles.label, { color: secondaryTextColor }]}>
+                  Landlord Name (Optional)
+                </ThemedText>
+                <TextInput
+                  style={[styles.input, { backgroundColor: inputBgColor, borderColor, color: textColor }]}
+                  placeholder="Enter landlord name"
+                  placeholderTextColor={secondaryTextColor}
+                  value={formData.landlordName}
+                  onChangeText={(text) => setFormData(prev => ({ ...prev, landlordName: text }))}
+                />
+              </View>
+            </View>
+          )}
 
           {/* Rent Complete Property (Only for non-multi-unit) */}
           {!isMultiUnit && (

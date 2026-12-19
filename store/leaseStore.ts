@@ -208,7 +208,7 @@ export const useLeaseStore = create<LeaseStore>((set, get) => ({
     console.log('📤 Primary Applicant data:', {
       fullName: tenantDraft.personal.fullName,
       email: tenantDraft.personal.email,
-      phone: tenantDraft.personal.phoneNumber,
+      phone: tenantDraft.personal.phone,
     });
     
     const application: LeaseApplication = {
@@ -220,12 +220,6 @@ export const useLeaseStore = create<LeaseStore>((set, get) => ({
       submittedAt: new Date().toISOString(),
       propertyId, // Include propertyId if provided
     };
-
-    // Save to local state
-    set({
-      tenantApplication: application,
-      landlordApplications: [...get().landlordApplications, application],
-    });
 
     // Save to database if we have required data
     if (propertyId && userId) {
@@ -247,7 +241,7 @@ export const useLeaseStore = create<LeaseStore>((set, get) => ({
         subUnitId: subUnitId && subUnitId !== '' ? subUnitId : undefined,
         applicantName: tenantDraft.personal.fullName,
         applicantEmail: tenantDraft.personal.email,
-        applicantPhone: tenantDraft.personal.phoneNumber,
+        applicantPhone: tenantDraft.personal.phone,
         formData: tenantDraft,
         coApplicants: coApplicants, // Pass co-applicants to be saved
         inviteId,
@@ -255,18 +249,25 @@ export const useLeaseStore = create<LeaseStore>((set, get) => ({
 
       if (result.success) {
         console.log('✅ Application saved to database:', result.applicationId);
+        set({
+          tenantApplication: application,
+          landlordApplications: [...get().landlordApplications, application],
+        });
         return result.applicationId || applicationId;
-      } else {
-        console.error('❌ Failed to save application to database:', result.error);
       }
-    } else {
-      console.warn('⚠️ Missing required data for database save:', { 
-        hasPropertyId: !!propertyId, 
-        hasUserId: !!userId 
-      });
+      console.error('❌ Failed to save application to database:', result.error);
+      const failure = new Error(result.error || 'Failed to save application') as Error & { alreadyApplied?: boolean };
+      failure.alreadyApplied = !!(result as { alreadyApplied?: boolean }).alreadyApplied;
+      throw failure;
     }
 
-    return applicationId;
+    // Without a property the landlord can never see this application, so fail
+    // loudly instead of reporting a local-only "submission" as success.
+    console.warn('⚠️ Missing required data for database save:', {
+      hasPropertyId: !!propertyId,
+      hasUserId: !!userId,
+    });
+    throw new Error('Missing property or user for application submission');
   },
 
   getTenantStatus: () => {

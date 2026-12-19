@@ -164,6 +164,15 @@ export default function RootLayout() {
       } else {
         router.replace('/(tabs)/landlord-dashboard');
       }
+    } else if (
+      user &&
+      inTabsGroup &&
+      ((user.role === 'tenant' && segments[1] === 'landlord-dashboard') ||
+        (user.role !== 'tenant' && segments[1] === 'tenant-dashboard'))
+    ) {
+      // The tabs navigator falls back to its first screen (landlord-dashboard) when it
+      // remounts (e.g. after a hot reload). Keep each role on its own dashboard.
+      router.replace(user.role === 'tenant' ? '/(tabs)/tenant-dashboard' : '/(tabs)/landlord-dashboard');
     } else if (user && !inAuthGroup && !isInviteRoute && !inAraPartnerGroup) {
       (async () => {
         const pendingToken = await AsyncStorage.getItem('pendingInviteToken');

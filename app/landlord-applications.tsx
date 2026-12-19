@@ -20,6 +20,8 @@ import {
 } from '@/lib/supabase';
 import { useOntarioLeaseStore } from '@/store/ontarioLeaseStore';
 import { fmtDate } from '@/lib/dateUtils';
+import { getLeaseStage } from '@/utils/leaseStage';
+import { startUploadSignedLease } from '@/utils/uploadSignedLease';
 
 interface Application {
   id: string;
@@ -51,6 +53,7 @@ export default function LandlordApplicationsScreen() {
     application_id: string | null;
     version: number | null;
     signed_pdf_url: string | null;
+    effective_date: string | null;
   };
 
   const [applicationLeases, setApplicationLeases] = useState<
@@ -58,6 +61,7 @@ export default function LandlordApplicationsScreen() {
   >({});
   const [convertingApplicationId, setConvertingApplicationId] = useState<string | null>(null);
   const [approvingMoveInId, setApprovingMoveInId] = useState<string | null>(null);
+  const [uploadingLeaseId, setUploadingLeaseId] = useState<string | null>(null);
 
   const isDark = colorScheme === 'dark';
   const bgColor = isDark ? '#0B0B0C' : '#F2F2F4';
@@ -110,7 +114,7 @@ export default function LandlordApplicationsScreen() {
         try {
           const { data, error } = await supabase
             .from('leases')
-            .select('id, status, tenant_id, application_id, version, signed_pdf_url')
+            .select('id, status, tenant_id, application_id, version, signed_pdf_url, effective_date')
             .eq('application_id', app.id)
             .order('updated_at', { ascending: false })
             .limit(1);
@@ -127,6 +131,7 @@ export default function LandlordApplicationsScreen() {
               application_id: row.application_id ?? app.id,
               version: row.version ?? null,
               signed_pdf_url: row.signed_pdf_url ?? null,
+              effective_date: row.effective_date ?? null,
             };
           } else {
             leaseMap[app.id] = null;
@@ -262,21 +267,9 @@ export default function LandlordApplicationsScreen() {
       ? leaseNeedsApplicantTenantConversion({ ...al, application_id: al.application_id || item.id })
       : false;
 
-    const phaseAccent =
-      phase === 'sent' || phase === 'awaiting_landlord'
-        ? { bg: '#f59e0b15', border: '#f59e0b', color: '#f59e0b', icon: 'clock-outline' as const }
-        : phase === 'fully_signed'
-          ? { bg: '#10b98115', border: '#10b981', color: '#10b981', icon: 'check-circle' as const }
-          : { bg: `${primaryColor}15`, border: primaryColor, color: primaryColor, icon: 'file-document-check' as const };
-
-    const leaseLabel =
-      phase === 'sent'
-        ? 'Awaiting Tenant Signature (Sent)'
-        : phase === 'awaiting_landlord'
-          ? 'Pending Landlord Signature'
-          : phase === 'fully_signed'
-            ? 'Fully Signed (View)'
-            : 'View Lease Details';
+    const stage = al ? getLeaseStage(al, item.applicant_name) : null;
+    const badgeText = stage ? stage.badge : item.status.replace(/_/g, ' ');
+    const badgeColor = stage ? stage.color : getStatusColor(item.status);
 
     return (
     <TouchableOpacity
@@ -294,12 +287,18 @@ export default function LandlordApplicationsScreen() {
             {item.property_address || 'Property Address'}
           </ThemedText>
         </View>
-        <View style={[styles.statusBadge, { backgroundColor: `${getStatusColor(item.status)}20` }]}>
-          <ThemedText style={[styles.statusText, { color: getStatusColor(item.status) }]}>
-            {item.status.replace('_', ' ').toUpperCase()}
+        <View style={[styles.statusBadge, { backgroundColor: `${badgeColor}1A` }]}>
+          <ThemedText style={[styles.statusText, { color: badgeColor }]}>
+            {badgeText.toUpperCase()}
           </ThemedText>
         </View>
       </View>
+      {stage && (
+        <View style={[styles.nextStepRow, { backgroundColor: `${stage.color}12` }]}>
+          <MaterialCommunityIcons name={stage.icon as any} size={16} color={stage.color} />
+          <ThemedText style={[styles.nextStepText, { color: textPrimaryColor }]}>{stage.next}</ThemedText>
+        </View>
+      )}
       <View style={styles.applicationFooter}>
         <ThemedText style={[styles.applicationDate, { color: textSecondaryColor }]}>
           Submitted: {formatDate(item.submitted_at)}
@@ -351,33 +350,53 @@ export default function LandlordApplicationsScreen() {
 
           {applicationLeases[item.id] && (
             <View style={styles.leaseBlock}>
-              <TouchableOpacity
-                style={[
-                  styles.leaseExistsContainer,
-                  {
-                    backgroundColor: phaseAccent.bg,
-                    borderColor: phaseAccent.border,
-                  },
-                ]}
-                onPress={(e) => {
-                  e.stopPropagation();
-                  router.push(`/lease-detail?id=${applicationLeases[item.id]!.id}`);
-                }}>
-                <MaterialCommunityIcons
-                  name={phaseAccent.icon}
-                  size={16}
-                  color={phaseAccent.color}
-                />
-                <ThemedText
+              <View style={styles.leaseActionRow}>
+                {stage?.canUploadSigned && (user?.role === 'landlord' || user?.role === 'manager') && (
+                  <TouchableOpacity
+                    style={[styles.actionButton, { backgroundColor: primaryColor, flex: 1 }]}
+                    disabled={uploadingLeaseId === al!.id}
+                    onPress={(e) => {
+                      e.stopPropagation();
+                      if (!user?.id) return;
+                      startUploadSignedLease({
+                        leaseId: al!.id,
+                        userId: user.id,
+                        setBusy: (busy) => setUploadingLeaseId(busy ? al!.id : null),
+                        onDone: loadApplications,
+                      });
+                    }}>
+                    {uploadingLeaseId === al!.id ? (
+                      <ActivityIndicator size="small" color={onPrimaryColor} />
+                    ) : (
+                      <>
+                        <MaterialCommunityIcons name="file-upload-outline" size={16} color={onPrimaryColor} />
+                        <ThemedText style={[styles.actionButtonText, { color: onPrimaryColor }]}>Upload Signed Lease</ThemedText>
+                      </>
+                    )}
+                  </TouchableOpacity>
+                )}
+                <TouchableOpacity
                   style={[
-                    styles.leaseExistsText,
-                    {
-                      color: phaseAccent.color,
-                    },
-                  ]}>
-                  {leaseLabel}
-                </ThemedText>
-              </TouchableOpacity>
+                    styles.actionButton,
+                    stage?.needsSend
+                      ? { backgroundColor: primaryColor, flex: 1 }
+                      : { backgroundColor: 'transparent', borderWidth: 1, borderColor, flex: stage?.canUploadSigned ? 0 : 1, paddingHorizontal: 16 },
+                  ]}
+                  onPress={(e) => {
+                    e.stopPropagation();
+                    router.push(`/lease-detail?id=${al!.id}`);
+                  }}>
+                  <MaterialCommunityIcons
+                    name={stage?.needsSend ? 'send' : 'file-document-outline'}
+                    size={16}
+                    color={stage?.needsSend ? onPrimaryColor : textPrimaryColor}
+                  />
+                  <ThemedText
+                    style={[styles.actionButtonText, { color: stage?.needsSend ? onPrimaryColor : textPrimaryColor }]}>
+                    {stage?.needsSend ? 'Open & Send Lease' : 'View Lease'}
+                  </ThemedText>
+                </TouchableOpacity>
+              </View>
 
               {needsConvert && (
                   <TouchableOpacity
@@ -475,6 +494,24 @@ export default function LandlordApplicationsScreen() {
 }
 
 const styles = StyleSheet.create({
+  nextStepRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 10,
+    marginTop: 12,
+  },
+  nextStepText: {
+    flex: 1,
+    fontSize: 13,
+    lineHeight: 19,
+  },
+  leaseActionRow: {
+    flexDirection: 'row',
+    gap: 10,
+  },
   container: {
     flex: 1,
   },
@@ -621,6 +658,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
+    minHeight: 44,
     paddingVertical: 10,
     paddingHorizontal: 12,
     borderRadius: 8,

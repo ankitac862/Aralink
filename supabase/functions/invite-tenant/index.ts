@@ -253,22 +253,39 @@ serve(async (req) => {
       return json({ error: 'Property not found' }, 404);
     }
 
-    if (property.user_id !== authData.user.id) {
-      return json({ error: 'Forbidden' }, 403);
+    // The property's landlord, or its active property manager. Either way the records below
+    // belong to the landlord (landlordId); a manager is only recorded as the link's creator.
+    const isOwner = property.user_id === authData.user.id;
+    if (!isOwner) {
+      const { data: managerLink } = await supabase
+        .from('property_collaborators')
+        .select('property_id')
+        .eq('property_id', propertyId)
+        .eq('manager_id', authData.user.id)
+        .eq('status', 'active')
+        .limit(1)
+        .maybeSingle();
+      if (!managerLink) {
+        return json({ error: 'Forbidden' }, 403);
+      }
     }
+    const landlordId: string = property.user_id;
 
-    // Ensure landlord has a profile (required for foreign key)
-    await supabase.from('profiles').upsert(
-      {
-        id: authData.user.id,
-        email: authData.user.email,
-        full_name: authData.user.user_metadata?.full_name || authData.user.email?.split('@')[0],
-        user_type: 'landlord',
-        account_status: 'active',
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: 'id' }
-    );
+    // Ensure landlord has a profile (required for foreign key). Only when the landlord is the
+    // caller: it sets the caller's account type to landlord, which must not happen to a manager.
+    if (isOwner) {
+      await supabase.from('profiles').upsert(
+        {
+          id: authData.user.id,
+          email: authData.user.email,
+          full_name: authData.user.user_metadata?.full_name || authData.user.email?.split('@')[0],
+          user_type: 'landlord',
+          account_status: 'active',
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'id' }
+      );
+    }
 
     const { data: existingProfile, error: profileError } = await supabase
       .from('profiles')
@@ -351,7 +368,7 @@ serve(async (req) => {
       if (upsertError) return json({ error: upsertError.message }, 500);
 
       const { error: applicantError } = await supabase.from('applicants').insert({
-        landlord_id: authData.user.id,
+        landlord_id: landlordId,
         property_id: propertyId,
         first_name: tenantName || tenantEmail.split('@')[0],
         last_name: '',
@@ -501,7 +518,7 @@ serve(async (req) => {
       .insert({
         token_hash: tokenHash,
         property_id: propertyId,
-        landlord_id: authData.user.id,
+        landlord_id: landlordId,
         tenant_id: tenantId,
         tenant_email: tenantEmail,
         unit_id: unitId,
@@ -537,7 +554,7 @@ serve(async (req) => {
           type: autoActivate ? 'property_assigned' : 'invite',
           title: notificationTitle,
           message: notificationMessage,
-          data: { token, inviteId: invite.id, propertyId, unitId, subUnitId, landlordId: authData.user.id },
+          data: { token, inviteId: invite.id, propertyId, unitId, subUnitId, landlordId },
           created_at: now.toISOString(),
         }).select();
 

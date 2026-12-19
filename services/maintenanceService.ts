@@ -1,4 +1,4 @@
-import { supabase } from '@/lib/supabase';
+import { supabase, fetchManagedPropertyIds, resolvePropertyOwnerId, notifyPropertyManagers } from '@/lib/supabase';
 import { triggerPushNotification } from '@/lib/sendPushNotification';
 import {
   MaintenanceCreatorRole,
@@ -135,6 +135,12 @@ export async function createMaintenanceRequest(
     const createdByRole: MaintenanceCreatorRole = input.createdByRole || 'tenant';
     const createdById = input.createdById || input.tenantId;
     const initialStatus = getInitialStatus(createdByRole);
+    // A manager logs requests on the landlord's behalf: the landlord stays landlord_id so
+    // the request shows up on their screens too.
+    const landlordId =
+      createdByRole === 'manager'
+        ? await resolvePropertyOwnerId(input.propertyId, input.landlordId)
+        : input.landlordId;
 
     const initialActivity: MaintenanceActivity = {
       id: `act-${Date.now()}`,
@@ -145,7 +151,7 @@ export async function createMaintenanceRequest(
 
     const requestData = {
       tenant_id: input.tenantId,
-      landlord_id: input.landlordId,
+      landlord_id: landlordId,
       property_id: input.propertyId,
       unit_id: input.unitId || null,
       sub_unit_id: input.subUnitId || null,
@@ -184,7 +190,7 @@ export async function createMaintenanceRequest(
     // Notifications based on who created the request
     await _notifyOnCreate({
       createdByRole,
-      landlordId: input.landlordId,
+      landlordId,
       tenantId: input.tenantId,
       requestId: data.id,
       propertyId: input.propertyId,
@@ -230,6 +236,20 @@ async function _notifyOnCreate(params: {
         body: `New ${urgency} priority request: ${title}`,
         data: { type: 'maintenance_request', ...notifData },
       });
+      // And the property's managers, with the same alert.
+      await notifyPropertyManagers({
+        propertyId,
+        skip: [landlordId, tenantId],
+        type: 'maintenance_request',
+        title: 'New Maintenance Request',
+        message: `New ${urgency} priority request: ${title}`,
+        data: notifData,
+        push: {
+          title: 'New Maintenance Request',
+          body: `New ${urgency} priority request: ${title}`,
+          data: { type: 'maintenance_request', ...notifData },
+        },
+      });
     } else {
       // Landlord or manager created — notify tenant
       await supabase.from('notifications').insert({
@@ -265,8 +285,14 @@ export async function fetchMaintenanceRequests(
 
     if (userType === 'tenant') {
       query = query.eq('tenant_id', userId);
+    } else if (userType === 'manager') {
+      // Managers: their own requests plus every request on a property they manage.
+      const managedIds = await fetchManagedPropertyIds(userId);
+      query =
+        managedIds.length > 0
+          ? query.or(`landlord_id.eq.${userId},property_id.in.(${managedIds.join(',')})`)
+          : query.eq('landlord_id', userId);
     } else {
-      // landlord and manager both filter by landlord_id
       query = query.eq('landlord_id', userId);
     }
 

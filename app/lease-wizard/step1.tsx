@@ -51,6 +51,8 @@ export default function LeaseWizardStep1() {
   const routeParams = useLocalSearchParams<{
     applicationId?: string;
     propertyId?: string;
+    unitId?: string;
+    subUnitId?: string;
     tenantName?: string;
   }>();
 
@@ -88,7 +90,16 @@ export default function LeaseWizardStep1() {
       });
 
       if (routeParams.propertyId) {
-        setPropertyContext({ propertyId: routeParams.propertyId });
+        // Keep the unit/room (and tenant) the caller already set for this property —
+        // overwriting with only propertyId used to drop the applicant's room from the lease.
+        const current = useOntarioLeaseStore.getState();
+        if (current.propertyId !== routeParams.propertyId) {
+          setPropertyContext({
+            propertyId: routeParams.propertyId,
+            unitId: routeParams.unitId || undefined,
+            subUnitId: routeParams.subUnitId || undefined,
+          });
+        }
       }
 
       if (routeParams.applicationId) {

@@ -3,20 +3,23 @@ import { StyleSheet, Text, View, useColorScheme } from 'react-native';
 import { Circle, Svg } from 'react-native-svg';
 
 interface RentChartProps {
-  collected: number;
-  overdue: number;   // replaces notPaid + pending — truly unpaid amount
-  total: number;
+  /** Rent money received in the period. */
+  received: number;
+  /** Rent owed for the period (active leases). */
+  due: number;
+  /** Part of `due` that's settled — the green arc. */
+  covered: number;
+  /** Part of `due` still unpaid — turns the rest of the ring red. */
+  overdue: number;
 }
 
-const RentChart: React.FC<RentChartProps> = ({ collected, overdue, total }) => {
+const RentChart: React.FC<RentChartProps> = ({ received, due, covered, overdue }) => {
   const colorScheme = useColorScheme();
   const isDark = colorScheme === 'dark';
 
-  const safeTotal = total > 0 ? total : (collected > 0 ? collected : 1);
-
-  // Cap paid at 100% of total for chart purposes
-  const paidPercent = Math.min((collected / safeTotal) * 100, 100);
-  const overduePercent = Math.max(0, 100 - paidPercent);
+  const hasDue = due > 0;
+  // Nothing owed this period → plain grey ring, no "of $0".
+  const paidPercent = hasDue ? Math.min((covered / due) * 100, 100) : 0;
 
   const greenColor = '#34C759';
   const redColor = '#FF3B30';
@@ -25,14 +28,20 @@ const RentChart: React.FC<RentChartProps> = ({ collected, overdue, total }) => {
   const formatCurrency = (n: number) =>
     n.toLocaleString('en-US', { maximumFractionDigits: 0 });
 
+  const bigAmount = hasDue ? covered : received;
+  const caption = hasDue ? `of $${formatCurrency(due)}` : 'No rent due';
+  const a11yLabel = hasDue
+    ? `$${formatCurrency(covered)} of $${formatCurrency(due)} rent paid${overdue > 0 ? `, $${formatCurrency(overdue)} overdue` : ''}`
+    : `No rent due${received > 0 ? `, $${formatCurrency(received)} received` : ''}`;
+
   return (
-    <View style={styles.chartContainer}>
+    <View style={styles.chartContainer} accessible accessibilityLabel={a11yLabel}>
       <View style={styles.chartWrapper}>
         <Svg width={160} height={160} viewBox="0 0 36 36" style={styles.svg}>
           {/* Track (full circle — overdue / grey) */}
           <Circle
             cx="18" cy="18" r="15.9154943092"
-            stroke={overdue > 0 ? redColor : trackColor}
+            stroke={hasDue && overdue > 0 ? redColor : trackColor}
             strokeWidth="3.5"
             fill="transparent"
           />
@@ -51,10 +60,10 @@ const RentChart: React.FC<RentChartProps> = ({ collected, overdue, total }) => {
 
         <View style={styles.centerTextContainer}>
           <Text style={[styles.centerTextLarge, { color: isDark ? '#FFFFFF' : '#111315' }]}>
-            ${formatCurrency(collected)}
+            ${formatCurrency(bigAmount)}
           </Text>
           <Text style={[styles.centerTextSmall, { color: isDark ? '#9BA1A6' : '#6E7377' }]}>
-            of ${formatCurrency(total)}
+            {caption}
           </Text>
         </View>
       </View>

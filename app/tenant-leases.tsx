@@ -1,10 +1,10 @@
 /**
- * Tenant Leases Screen
- * 
- * Shows all leases for the tenant:
- * - Leases pending signature
- * - Signed leases
- * - Can view, download, and sign leases
+ * Tenant "My documents" screen (route kept as /tenant-leases so existing links still work).
+ *
+ * - Leases, grouped by status (pending signature, waiting on landlord, signed/active, other);
+ *   tap one for the lease detail (download / reject).
+ * - "From your landlord": files the landlord or manager shared with this tenant or with
+ *   everyone at the property (lib/tenantDocuments.ts). Hidden until that's set up.
  */
 
 import React, { useState, useEffect } from 'react';
@@ -14,6 +14,7 @@ import {
   TouchableOpacity,
   View,
   ActivityIndicator,
+  Alert,
   RefreshControl,
 } from 'react-native';
 import { useRouter, useFocusEffect } from 'expo-router';
@@ -26,6 +27,13 @@ import { useColorScheme } from '@/hooks/use-color-scheme';
 import { useAuthStore } from '@/store/authStore';
 import { fetchLeasesByTenant, DbLease } from '@/lib/supabase';
 import { fmtDate } from '@/lib/dateUtils';
+import {
+  documentIcon,
+  fetchMyDocuments,
+  formatFileSize,
+  openDocument,
+  type MyDocument,
+} from '@/lib/tenantDocuments';
 
 export default function TenantLeasesScreen() {
   const colorScheme = useColorScheme();
@@ -34,6 +42,8 @@ export default function TenantLeasesScreen() {
   const { user } = useAuthStore();
 
   const [leases, setLeases] = useState<DbLease[]>([]);
+  const [documents, setDocuments] = useState<MyDocument[]>([]);
+  const [openingId, setOpeningId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
@@ -69,8 +79,10 @@ export default function TenantLeasesScreen() {
 
     console.log('📋 [Tenant Leases] Loading leases for user:', user.id);
     setIsLoading(true);
-    try {
-      const data = await fetchLeasesByTenant(user.id);
+    // Leases and shared files load side by side; one failing doesn't hide the other.
+    const [leaseResult, docResult] = await Promise.allSettled([fetchLeasesByTenant(user.id), fetchMyDocuments()]);
+    if (leaseResult.status === 'fulfilled') {
+      const data = leaseResult.value;
       console.log('✅ [Tenant Leases] Loaded leases:', data.length);
       console.log('📄 [Tenant Leases] Lease details:', JSON.stringify(data.map(l => ({
         id: l.id,
@@ -79,11 +91,22 @@ export default function TenantLeasesScreen() {
         application_id: l.application_id
       })), null, 2));
       setLeases(data);
-    } catch (error) {
-      console.error('❌ [Tenant Leases] Error loading leases:', error);
-    } finally {
-      setIsLoading(false);
+    } else {
+      console.error('❌ [Tenant Leases] Error loading leases:', leaseResult.reason);
     }
+    if (docResult.status === 'fulfilled') {
+      setDocuments(docResult.value.documents);
+    } else {
+      console.error('❌ [Tenant Leases] Error loading documents:', docResult.reason);
+    }
+    setIsLoading(false);
+  };
+
+  const handleOpenDocument = async (doc: MyDocument) => {
+    setOpeningId(doc.id);
+    const { error } = await openDocument(doc.storage_path);
+    setOpeningId(null);
+    if (error) Alert.alert('Could not open', error);
   };
 
   const handleRefresh = async () => {
@@ -141,7 +164,7 @@ export default function TenantLeasesScreen() {
       case 'uploaded':
         return 'Uploaded';
       case 'sent':
-        return 'Waiting for your signature';
+        return 'Sign & email to your landlord';
       case 'signed':
         return 'Waiting for landlord approval';
       case 'signed_pending_move_in':
@@ -245,12 +268,43 @@ export default function TenantLeasesScreen() {
     );
   };
 
+  const renderDocumentRow = (doc: MyDocument) => {
+    const opening = openingId === doc.id;
+    const audience = doc.shared_with_all ? `Everyone at ${doc.property_label || 'your home'}` : 'For you';
+    const meta = [audience, formatDate(doc.created_at), formatFileSize(doc.file_size)].filter(Boolean).join(' · ');
+    return (
+      <TouchableOpacity
+        key={doc.id}
+        style={[styles.docRow, { backgroundColor: cardBgColor, borderColor }]}
+        onPress={() => handleOpenDocument(doc)}
+        disabled={opening}
+        accessibilityRole="button"
+        accessibilityLabel={`Open ${doc.file_name}`}
+      >
+        <MaterialCommunityIcons name={documentIcon(doc.file_name, doc.mime_type) as any} size={24} color={textColor} />
+        <View style={styles.docBody}>
+          <ThemedText style={[styles.docName, { color: textColor }]} numberOfLines={2}>
+            {doc.file_name}
+          </ThemedText>
+          <ThemedText style={[styles.docMeta, { color: secondaryTextColor }]} numberOfLines={1}>
+            {meta}
+          </ThemedText>
+        </View>
+        {opening ? (
+          <ActivityIndicator size="small" color={secondaryTextColor} />
+        ) : (
+          <MaterialCommunityIcons name="open-in-new" size={20} color={secondaryTextColor} />
+        )}
+      </TouchableOpacity>
+    );
+  };
+
   if (isLoading) {
     return (
       <ThemedView style={[styles.container, styles.centerContent, { backgroundColor: bgColor }]}>
         <ActivityIndicator size="large" color={primaryColor} />
         <ThemedText style={[styles.loadingText, { color: secondaryTextColor }]}>
-          Loading your leases...
+          Loading your documents...
         </ThemedText>
       </ThemedView>
     );
@@ -263,19 +317,19 @@ export default function TenantLeasesScreen() {
         <TouchableOpacity onPress={() => router.back()}>
           <MaterialCommunityIcons name="arrow-left" size={24} color={textColor} />
         </TouchableOpacity>
-        <ThemedText style={[styles.headerTitle, { color: textColor }]}>My Leases</ThemedText>
+        <ThemedText style={[styles.headerTitle, { color: textColor }]}>My documents</ThemedText>
         <View style={{ width: 24 }} />
       </View>
 
-      {leases.length === 0 ? (
+      {leases.length === 0 && documents.length === 0 ? (
         <ScrollView
           contentContainerStyle={styles.centerContent}
           refreshControl={<RefreshControl refreshing={isRefreshing} onRefresh={handleRefresh} />}
         >
-          <MaterialCommunityIcons name="file-document-outline" size={64} color={secondaryTextColor} />
-          <ThemedText style={[styles.emptyTitle, { color: textColor }]}>No Leases Yet</ThemedText>
+          <MaterialCommunityIcons name="folder-outline" size={64} color={secondaryTextColor} />
+          <ThemedText style={[styles.emptyTitle, { color: textColor }]}>No documents yet</ThemedText>
           <ThemedText style={[styles.emptyText, { color: secondaryTextColor }]}>
-            Your leases will appear here once they're sent to you
+            Your leases and files your landlord shares with you will appear here
           </ThemedText>
         </ScrollView>
       ) : (
@@ -334,6 +388,14 @@ export default function TenantLeasesScreen() {
                     !['sent', 'signed', 'signed_pending_move_in', 'active'].includes(l.status)
                 )
                 .map(renderLeaseCard)}
+            </View>
+          )}
+
+          {/* Files shared by the landlord / manager */}
+          {documents.length > 0 && (
+            <View style={styles.section}>
+              <ThemedText style={[styles.sectionTitle, { color: textColor }]}>From your landlord</ThemedText>
+              {documents.map(renderDocumentRow)}
             </View>
           )}
         </ScrollView>
@@ -467,5 +529,28 @@ const styles = StyleSheet.create({
     fontSize: 14,
     textAlign: 'center',
     maxWidth: 250,
+  },
+  docRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    minHeight: 56,
+    marginBottom: 10,
+  },
+  docBody: {
+    flex: 1,
+    minWidth: 0,
+  },
+  docName: {
+    fontSize: 15,
+    fontWeight: '600',
+  },
+  docMeta: {
+    fontSize: 12,
+    marginTop: 2,
   },
 });

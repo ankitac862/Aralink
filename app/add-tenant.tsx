@@ -75,6 +75,24 @@ export default function AddTenantScreen() {
   const [showSubUnitDropdown, setShowSubUnitDropdown] = useState(false);
   const [showStartDatePicker, setShowStartDatePicker] = useState(false);
   const [showEndDatePicker, setShowEndDatePicker] = useState(false);
+  // Edit mode: the tenant's active property link, which is what the tenant app actually uses.
+  // `wholeProperty` = the tenancy covers the entire property (no unit/room).
+  const [activeLink, setActiveLink] = useState<{
+    id: string;
+    wholeProperty: boolean;
+    unitId?: string | null;
+    subUnitId?: string | null;
+    rentAmount?: number | null;
+  } | null>(null);
+  // Edit mode: a signed/active lease owns the tenancy terms (unit, room, rent, dates),
+  // so those fields are read-only here. Changing them needs a new lease.
+  const [leaseLock, setLeaseLock] = useState<{
+    leaseId: string;
+    status: string;
+    rent?: number;
+    startDate?: string | null;
+    endDate?: string | null;
+  } | null>(null);
 
   // Load properties from Supabase on mount
   useEffect(() => {
@@ -186,7 +204,7 @@ export default function AddTenantScreen() {
     // (unit_id may be null on the tenants row for by-room properties)
     supabase
       .from('tenant_property_links')
-      .select('unit_id, sub_unit_id')
+      .select('id, unit_id, sub_unit_id, rent_amount')
       .eq('tenant_id', existingTenant.id)
       .eq('property_id', existingTenant.propertyId)
       .eq('status', 'active')
@@ -195,11 +213,44 @@ export default function AddTenantScreen() {
       .maybeSingle()
       .then(({ data }) => {
         if (!data) return;
+        const wholeProperty = !data.unit_id && !data.sub_unit_id;
+        setActiveLink({
+          id: data.id,
+          wholeProperty,
+          unitId: data.unit_id,
+          subUnitId: data.sub_unit_id,
+          rentAmount: data.rent_amount != null ? Number(data.rent_amount) : null,
+        });
         setFormData(prev => ({
           ...prev,
-          unitId: data.unit_id || prev.unitId || '',
+          // The link is the source of truth: a whole-property tenancy has no unit/room.
+          unitId: wholeProperty ? '' : data.unit_id || prev.unitId || '',
           subUnitId: data.sub_unit_id || '',
         }));
+      });
+  }, [existingTenant?.id]);
+
+  // Edit mode: is this tenant on a signed or active lease?
+  useEffect(() => {
+    if (!existingTenant?.id) return;
+    supabase
+      .from('leases')
+      .select('id, status, effective_date, expiry_date, form_data')
+      .eq('tenant_id', existingTenant.id)
+      .in('status', ['signed_pending_move_in', 'active'])
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle()
+      .then(({ data }) => {
+        if (!data) return;
+        const baseRent = Number((data as any).form_data?.baseRent);
+        setLeaseLock({
+          leaseId: data.id,
+          status: data.status,
+          rent: Number.isFinite(baseRent) && baseRent > 0 ? baseRent : undefined,
+          startDate: data.effective_date,
+          endDate: data.expiry_date,
+        });
       });
   }, [existingTenant?.id]);
 
@@ -293,7 +344,8 @@ export default function AddTenantScreen() {
       propertyId,
       unitId: autoUnitId,
       subUnitId: '',
-      rentAmount: '',
+      // When editing, never silently replace the tenant's agreed rent.
+      rentAmount: isEditing ? prev.rentAmount : '',
       startDate: prev.startDate || startDate,
       endDate: prev.endDate || endDate,
     }));
@@ -301,7 +353,7 @@ export default function AddTenantScreen() {
     setPropertySearch('');
 
     // Auto-set rent for single unit properties
-    if (property?.propertyType === 'single_unit' && property.rentAmount) {
+    if (!isEditing && property?.propertyType === 'single_unit' && property.rentAmount) {
       setFormData(prev => ({ ...prev, rentAmount: property.rentAmount?.toString() || '' }));
     }
   };
@@ -313,7 +365,7 @@ export default function AddTenantScreen() {
       ...prev,
       unitId,
       subUnitId: '',
-      rentAmount: '',
+      rentAmount: isEditing ? prev.rentAmount : '',
       startDate: prev.startDate || startDate,
       endDate: prev.endDate || endDate,
     }));
@@ -321,7 +373,7 @@ export default function AddTenantScreen() {
 
     // Auto-set rent if rentEntireUnit is true
     const unit = availableUnits.find(u => u.id === unitId);
-    if (unit?.rentEntireUnit && unit.defaultRentPrice) {
+    if (!isEditing && unit?.rentEntireUnit && unit.defaultRentPrice) {
       setFormData(prev => ({ ...prev, rentAmount: unit.defaultRentPrice?.toString() || '' }));
     }
   };
@@ -332,7 +384,7 @@ export default function AddTenantScreen() {
     setFormData(prev => ({
       ...prev,
       subUnitId,
-      rentAmount: '',
+      rentAmount: isEditing ? prev.rentAmount : '',
       startDate: prev.startDate || startDate,
       endDate: prev.endDate || endDate,
     }));
@@ -340,7 +392,7 @@ export default function AddTenantScreen() {
 
     // Auto-set rent for room
     const subUnit = availableSubUnits.find(s => s.id === subUnitId);
-    if (subUnit?.rentPrice) {
+    if (!isEditing && subUnit?.rentPrice) {
       setFormData(prev => ({ ...prev, rentAmount: subUnit.rentPrice?.toString() || '' }));
     }
   };
@@ -392,21 +444,67 @@ export default function AddTenantScreen() {
   };
 
   const handleSubmit = async () => {
-    if (!formData.firstName.trim() || !formData.lastName.trim()) {
-      Alert.alert('Error', 'Please enter first and last name');
+    // Last name is optional (some tenants use a single name, e.g. from applications).
+    if (!formData.firstName.trim()) {
+      Alert.alert('Error', 'Please enter a first name');
       return;
     }
     if (!formData.email.trim()) {
       Alert.alert('Error', 'Please enter email address');
       return;
     }
+
+    // Tenant on a signed/active lease: only personal details are editable. Unit, room,
+    // rent and dates belong to the lease, so they're left exactly as they are.
+    if (isEditing && id && leaseLock) {
+      setIsSubmitting(true);
+      try {
+        let photoUrl = formData.photo;
+        if (formData.photo && !formData.photo.startsWith('http') && user?.id) {
+          const result = await uploadImage(formData.photo, STORAGE_BUCKETS.TENANT_PHOTOS, `tenants/${user.id}`);
+          if (result.success && result.url) photoUrl = result.url;
+        }
+        let idProof1Url = formData.idProof1;
+        if (formData.idProof1 && !formData.idProof1.startsWith('http') && user?.id) {
+          const result = await uploadImage(formData.idProof1, STORAGE_BUCKETS.TENANT_PHOTOS, `tenants/${user.id}/id-proofs`);
+          if (result.success && result.url) idProof1Url = result.url;
+        }
+        let idProof2Url = formData.idProof2;
+        if (formData.idProof2 && !formData.idProof2.startsWith('http') && user?.id) {
+          const result = await uploadImage(formData.idProof2, STORAGE_BUCKETS.TENANT_PHOTOS, `tenants/${user.id}/id-proofs`);
+          if (result.success && result.url) idProof2Url = result.url;
+        }
+        await updateTenant(id, {
+          firstName: formData.firstName.trim(),
+          lastName: formData.lastName.trim(),
+          email: formData.email.trim(),
+          phone: formData.phone.trim(),
+          photo: photoUrl || undefined,
+          idProof1: idProof1Url || undefined,
+          idProof2: idProof2Url || undefined,
+        });
+        // Same as a normal edit: no success alert, just navigate back.
+        setTimeout(() => {
+          router.back();
+        }, 100);
+      } catch (error) {
+        console.error('Error saving tenant:', error);
+        Alert.alert('Error', 'Failed to save tenant. Please try again.');
+      } finally {
+        setIsSubmitting(false);
+      }
+      return;
+    }
+
     if (!formData.propertyId) {
       Alert.alert('Error', 'Please select a property');
       return;
     }
     
     // Validate unit selection for multi-unit properties
-    if (selectedProperty?.propertyType === 'multi_unit' && !formData.unitId) {
+    // (An existing whole-property tenancy being edited doesn't need a unit.)
+    const keepsWholeProperty = isEditing && !!activeLink?.wholeProperty && !formData.unitId;
+    if (selectedProperty?.propertyType === 'multi_unit' && !formData.unitId && !keepsWholeProperty) {
       Alert.alert('Error', 'Please select a unit');
       return;
     }
@@ -535,6 +633,20 @@ export default function AddTenantScreen() {
           idProof1: idProof1Url || undefined,
           idProof2: idProof2Url || undefined,
         });
+
+        // Keep the tenant's active property link in step with the edit — the tenant app
+        // reads unit/room/rent from the link, so it must not drift from the tenant record.
+        if (activeLink?.id && formData.propertyId === existingTenant?.propertyId) {
+          const { error: linkErr } = await supabase
+            .from('tenant_property_links')
+            .update({
+              unit_id: formData.unitId || null,
+              sub_unit_id: formData.subUnitId || null,
+              rent_amount: parseFloat(formData.rentAmount),
+            })
+            .eq('id', activeLink.id);
+          if (linkErr) console.warn('Could not update tenant property link (non-blocking):', linkErr);
+        }
       } else {
         if (!user?.id) {
           Alert.alert('Error', 'You must be signed in to invite a tenant.');
@@ -666,9 +778,13 @@ export default function AddTenantScreen() {
         }
 
         // Show success message — note when email couldn't be sent
-        const emailFailed = inviteResult?.emailQueued === false && !inviteResult?.notificationQueued;
+        // A new tenant has no password until they open the email link, so an in-app
+        // notification alone can't reach them.
+        const emailFailed =
+          inviteResult?.emailQueued === false &&
+          (inviteResult?.inviteFlow === 'applicant' || !inviteResult?.notificationQueued);
         const successMessage = emailFailed
-          ? 'Tenant has been saved. The invite email could not be sent — please follow up with them directly or resend later.'
+          ? "Tenant has been saved, but the invite email could not be sent, so they can't sign in yet. Please follow up with them directly or resend later."
           : inviteResult?.notificationQueued
           ? 'Tenant has been assigned to the property. They can now view their property details in the app.'
           : 'Tenant has been assigned to the property and will receive an email confirmation.';
@@ -818,7 +934,7 @@ export default function AddTenantScreen() {
                 />
               </View>
               <View style={[styles.inputGroup, { flex: 1 }]}>
-                <ThemedText style={[styles.label, { color: textColor }]}>Last Name *</ThemedText>
+                <ThemedText style={[styles.label, { color: textColor }]}>Last Name</ThemedText>
                 <TextInput
                   style={[styles.input, { backgroundColor: inputBgColor, borderColor, color: textColor }]}
                   placeholder="Enter last name"
@@ -859,6 +975,54 @@ export default function AddTenantScreen() {
             {/* Separator */}
             <View style={[styles.separator, { backgroundColor: borderColor }]} />
 
+            {leaseLock ? (
+              // Signed/active lease: tenancy terms are read-only here.
+              <View style={[styles.lockCard, { backgroundColor: cardBgColor, borderColor }]}>
+                <View style={styles.lockHeader}>
+                  <MaterialCommunityIcons name="lock-outline" size={18} color={textColor} />
+                  <ThemedText style={[styles.lockTitle, { color: textColor }]}>Set by the lease</ThemedText>
+                </View>
+                {[
+                  { label: 'Property', value: selectedProperty?.address1 || selectedProperty?.name || '—' },
+                  {
+                    label: 'Unit / room',
+                    value: (() => {
+                      const unit = selectedProperty?.units?.find(u => u.id === activeLink?.unitId);
+                      const room = unit?.subUnits?.find(s => s.id === activeLink?.subUnitId);
+                      if (!activeLink) return '—';
+                      if (!unit && !room) return 'Entire property';
+                      return [unit?.name, room ? `Room ${room.name}` : null].filter(Boolean).join(' · ');
+                    })(),
+                  },
+                  {
+                    label: 'Monthly rent',
+                    value: leaseLock.rent ? `$${leaseLock.rent.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : '—',
+                  },
+                  {
+                    label: 'Lease dates',
+                    value: `${leaseLock.startDate || '—'} → ${leaseLock.endDate && !isOpenEndedDate(leaseLock.endDate) ? leaseLock.endDate : 'ongoing'}`,
+                  },
+                ].map(row => (
+                  <View key={row.label} style={[styles.lockRow, { borderTopColor: borderColor }]}>
+                    <ThemedText style={[styles.lockLabel, { color: secondaryTextColor }]}>{row.label}</ThemedText>
+                    <ThemedText style={[styles.lockValue, { color: textColor }]} numberOfLines={2}>{row.value}</ThemedText>
+                  </View>
+                ))}
+                <ThemedText style={[styles.lockHint, { color: secondaryTextColor }]}>
+                  To change the unit, room, rent or dates, create a new lease for this tenant.
+                </ThemedText>
+                <TouchableOpacity
+                  style={[styles.lockButton, { borderColor }]}
+                  onPress={() => router.push({ pathname: '/lease-detail', params: { id: leaseLock.leaseId } } as any)}
+                  accessibilityRole="button"
+                  accessibilityLabel="View lease"
+                >
+                  <ThemedText style={[styles.lockButtonText, { color: textColor }]}>View lease</ThemedText>
+                  <MaterialCommunityIcons name="chevron-right" size={18} color={textColor} />
+                </TouchableOpacity>
+              </View>
+            ) : (
+            <>
             {/* CASCADING PROPERTY SELECTION */}
             
             {/* Property Selection — autocomplete */}
@@ -946,7 +1110,9 @@ export default function AddTenantScreen() {
             {/* Unit Selection (only for multi-unit properties) */}
             {selectedProperty?.propertyType === 'multi_unit' && availableUnits.length > 0 && (
               <View style={styles.inputGroup}>
-                <ThemedText style={[styles.label, { color: textColor }]}>Select Unit *</ThemedText>
+                <ThemedText style={[styles.label, { color: textColor }]}>
+                  {isEditing && activeLink?.wholeProperty ? 'Unit' : 'Select Unit *'}
+                </ThemedText>
                 <TouchableOpacity
                   style={[styles.select, { backgroundColor: inputBgColor, borderColor }]}
                   onPress={() => {
@@ -955,13 +1121,33 @@ export default function AddTenantScreen() {
                     setShowSubUnitDropdown(false);
                   }}
                 >
-                  <ThemedText style={[styles.selectText, { color: formData.unitId ? textColor : secondaryTextColor }]}>
-                    {selectedUnit ? selectedUnit.name : 'Select a unit'}
+                  <ThemedText
+                    style={[
+                      styles.selectText,
+                      { color: formData.unitId || (isEditing && activeLink?.wholeProperty) ? textColor : secondaryTextColor },
+                    ]}
+                  >
+                    {selectedUnit
+                      ? selectedUnit.name
+                      : isEditing && activeLink?.wholeProperty
+                        ? 'Entire property'
+                        : 'Select a unit'}
                   </ThemedText>
                   <MaterialCommunityIcons name="chevron-down" size={20} color={secondaryTextColor} />
                 </TouchableOpacity>
                 {showUnitDropdown && (
                   <View style={[styles.dropdown, { backgroundColor: cardBgColor, borderColor }]}>
+                    {isEditing && activeLink?.wholeProperty && (
+                      <TouchableOpacity
+                        style={[styles.dropdownItem, { borderBottomColor: borderColor }]}
+                        onPress={() => {
+                          setFormData(prev => ({ ...prev, unitId: '', subUnitId: '' }));
+                          setShowUnitDropdown(false);
+                        }}
+                      >
+                        <ThemedText style={[styles.dropdownItemText, { color: textColor }]}>Entire property</ThemedText>
+                      </TouchableOpacity>
+                    )}
                     {availableUnits.map((unit, index) => (
                       <TouchableOpacity
                         key={unit.id}
@@ -1171,6 +1357,8 @@ export default function AddTenantScreen() {
                 />
               </View>
             </View>
+            </>
+            )}
           </View>
         </ScrollView>
       </KeyboardAvoidingView>
@@ -1396,6 +1584,58 @@ const styles = StyleSheet.create({
   separator: {
     height: 1,
     marginVertical: 8,
+  },
+  lockCard: {
+    borderWidth: 1,
+    borderRadius: 14,
+    padding: 16,
+    gap: 4,
+  },
+  lockHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginBottom: 8,
+  },
+  lockTitle: {
+    fontSize: 16,
+    fontWeight: '600',
+  },
+  lockRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    gap: 12,
+    paddingVertical: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  lockLabel: {
+    fontSize: 14,
+  },
+  lockValue: {
+    fontSize: 14,
+    fontWeight: '500',
+    flexShrink: 1,
+    textAlign: 'right',
+  },
+  lockHint: {
+    fontSize: 13,
+    lineHeight: 18,
+    marginTop: 8,
+  },
+  lockButton: {
+    marginTop: 12,
+    minHeight: 44,
+    borderWidth: 1,
+    borderRadius: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+  },
+  lockButtonText: {
+    fontSize: 15,
+    fontWeight: '600',
   },
   infoBox: {
     flexDirection: 'row',
