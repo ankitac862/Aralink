@@ -4,8 +4,9 @@
  * Allows tenant to:
  * - View lease details
  * - Download PDF
- * - Sign the lease
- * - Upload signed document
+ * - See how to sign: the tenant signs outside the app and emails the signed copy to the
+ *   landlord, who uploads the final lease from their side.
+ * - Reject the lease
  */
 
 import React, { useState, useCallback } from 'react';
@@ -23,7 +24,6 @@ import {
 import { useFocusEffect, useRouter, useLocalSearchParams } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
-import * as DocumentPicker from 'expo-document-picker';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as Sharing from 'expo-sharing';
 
@@ -31,7 +31,7 @@ import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
 import { useColorScheme } from '@/hooks/use-color-scheme';
 import { useAuthStore } from '@/store/authStore';
-import { fetchLeaseById, updateLeaseInDb, uploadLeaseDocument, notifyLandlordLeaseCountersign, rejectLease, DbLease } from '@/lib/supabase';
+import { fetchLeaseById, rejectLease, DbLease, supabase } from '@/lib/supabase';
 import { fmtDate } from '@/lib/dateUtils';
 
 export default function TenantLeaseDetailScreen() {
@@ -44,8 +44,7 @@ export default function TenantLeaseDetailScreen() {
   const [lease, setLease] = useState<DbLease | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isProcessing, setIsProcessing] = useState(false);
-  const [showSignModal, setShowSignModal] = useState(false);
-  const [signature, setSignature] = useState('');
+  const [landlord, setLandlord] = useState<{ name: string; email: string | null } | null>(null);
   const [showRejectModal, setShowRejectModal] = useState(false);
   const [rejectReason, setRejectReason] = useState('');
 
@@ -73,6 +72,14 @@ export default function TenantLeaseDetailScreen() {
     try {
       const data = await fetchLeaseById(id as string);
       setLease(data);
+      if (data?.user_id) {
+        const { data: profile } = await supabase
+          .from('profiles')
+          .select('full_name, email')
+          .eq('id', data.user_id)
+          .maybeSingle();
+        setLandlord(profile ? { name: profile.full_name || 'Your landlord', email: profile.email || null } : null);
+      }
     } catch (error) {
       console.error('Error loading lease:', error);
       Alert.alert('Error', 'Failed to load lease details');
@@ -124,109 +131,23 @@ export default function TenantLeaseDetailScreen() {
     }
   };
 
-  const handleUploadSigned = async () => {
-    try {
-      const result = await DocumentPicker.getDocumentAsync({
-        type: 'application/pdf',
-        copyToCacheDirectory: true,
-      });
-
-      if (result.canceled) return;
-
-      setIsProcessing(true);
-
-      const uploadResult = await uploadLeaseDocument(
-        result.assets[0].uri,
-        lease!.id,
-        user!.id
-      );
-
-      if (uploadResult.success) {
-        // Update lease status to signed, keeping original URL intact and adding new signed version
-        await updateLeaseInDb(lease!.id, {
-          status: 'signed',
-          signed_date: new Date().toISOString(),
-          // original_pdf_url / document_url stay pointing at the unsigned original
-          // so landlord can see both unsign + tenant-signed before countersigning.
-          // signed_pdf_url holds the tenant-signed copy temporarily;
-          // landlord's countersign upload (v3) will overwrite it.
-          signed_pdf_url: uploadResult.url,
-          version: 2,
-        });
-
-        // Applicant → tenant conversion runs only after landlord finalizes (v3), not here.
-
-        // Notify the property owner (landlord) that countersign is pending.
-        // Non-blocking: signing should still succeed even if notifications fail.
-        await notifyLandlordLeaseCountersign({
-          leaseId: lease!.id,
-          tenantNames: lease!.form_data?.tenantNames,
-        });
-
-        Alert.alert(
-          'Uploaded',
-          'Your signed lease was uploaded. The lease is NOT fully complete until the landlord uploads the countersigned (final) copy.',
-          [{ text: 'OK', onPress: () => router.back() }]
-        );
-      } else {
-        Alert.alert('Error', uploadResult.error || 'Failed to upload document');
-      }
-    } catch (error) {
-      Alert.alert('Error', 'Failed to upload signed lease');
-    } finally {
-      setIsProcessing(false);
-    }
-  };
-
-  const handleSign = () => {
-    setShowSignModal(true);
-  };
-
-  const confirmSign = async () => {
-    if (!signature.trim()) {
-      Alert.alert('Error', 'Please enter your full name as signature');
+  const handleEmailLandlord = async () => {
+    if (!landlord?.email) {
+      Alert.alert('Landlord email not available', 'Reply to the lease email you received, or message your landlord in the app.');
       return;
     }
-
-    setShowSignModal(false);
-    setIsProcessing(true);
-
+    const address = getPropertyAddress();
+    const subject = encodeURIComponent(`Signed lease – ${address}`);
+    const body = encodeURIComponent(
+      `Hi ${landlord.name},\n\nPlease find my signed lease for ${address} attached.\n\nThanks,\n${user?.name || ''}`
+    );
+    const url = `mailto:${landlord.email}?subject=${subject}&body=${body}`;
     try {
-      // Update lease status to signed
-      await updateLeaseInDb(lease!.id, { 
-        status: 'signed',
-        signed_date: new Date().toISOString(),
-      });
-
-      const moveInDateText = lease?.effective_date
-        ? ` Move-in date: ${formatDate(lease.effective_date)}.`
-        : '';
-
-      if (lease!.application_id) {
-        Alert.alert(
-          'Signature recorded',
-          `Your signature is recorded. The lease is NOT fully complete until the landlord countersigns.${moveInDateText}`,
-          [{ text: 'OK', onPress: () => router.back() }]
-        );
-      } else {
-        Alert.alert(
-          'Signature recorded',
-          'Your signature is recorded. The lease is NOT fully complete until the landlord countersigns.',
-          [{ text: 'OK', onPress: () => router.back() }]
-        );
-      }
-
-      // Notify the property owner (landlord) that countersign is pending.
-      // Non-blocking: signing should still succeed even if notifications fail.
-      await notifyLandlordLeaseCountersign({
-        leaseId: lease!.id,
-        tenantNames: lease!.form_data?.tenantNames,
-      });
-    } catch (error) {
-      Alert.alert('Error', 'Failed to sign lease');
-    } finally {
-      setIsProcessing(false);
-      setSignature('');
+      const supported = await Linking.canOpenURL(url);
+      if (!supported) throw new Error('no mail app');
+      await Linking.openURL(url);
+    } catch {
+      Alert.alert('No email app', `Email the signed lease to ${landlord.email}.`);
     }
   };
 
@@ -375,7 +296,7 @@ export default function TenantLeaseDetailScreen() {
               {isFullySigned
                 ? 'Lease fully signed'
                 : canSign
-                ? 'Waiting for your signature'
+                ? 'Sign and email it to your landlord'
                 : isUserSigned
                 ? 'Waiting for landlord approval'
                 : isCreatedPhase
@@ -384,17 +305,42 @@ export default function TenantLeaseDetailScreen() {
             </ThemedText>
             <ThemedText style={[styles.statusDate, { color: secondaryTextColor }]}>
               {isFullySigned
-                ? 'Landlord has countersigned. This lease is complete.'
+                ? 'Your landlord uploaded the final signed lease. This lease is complete.'
                 : isUserSigned
                 ? 'You have signed. The landlord still needs to countersign.'
                 : canSign
-                ? 'Please review and sign this lease.'
+                ? 'Download the lease, sign it, and email the signed copy to your landlord.'
                 : isCreatedPhase
                 ? 'The landlord is still preparing/finalizing this lease. You’ll be notified when it’s ready to sign.'
                 : `Updated ${formatDate(lease.updated_at)}`}
             </ThemedText>
           </View>
         </View>
+
+        {/* How to sign (signing happens outside the app) */}
+        {canSign && (
+          <View style={[styles.card, { backgroundColor: cardBgColor, borderColor }]}>
+            <View style={[styles.cardHeader, { borderBottomColor: borderColor }]}>
+              <MaterialCommunityIcons name="draw-pen" size={20} color={primaryColor} />
+              <ThemedText style={[styles.cardTitle, { color: textColor }]}>How to sign</ThemedText>
+            </View>
+            {[
+              'Download the lease and read it carefully.',
+              'Sign it — print and sign by hand, or use a PDF app.',
+              landlord?.email
+                ? `Email the signed copy to ${landlord.name} (${landlord.email}), or reply to the lease email.`
+                : 'Email the signed copy to your landlord, or reply to the lease email.',
+              'Your landlord uploads the signed lease and you get a notification when it is complete.',
+            ].map((step, i) => (
+              <View key={i} style={styles.stepRow}>
+                <View style={[styles.stepNumber, { backgroundColor: `${warningColor}25` }]}>
+                  <ThemedText style={[styles.stepNumberText, { color: warningColor }]}>{i + 1}</ThemedText>
+                </View>
+                <ThemedText style={[styles.stepText, { color: textColor }]}>{step}</ThemedText>
+              </View>
+            ))}
+          </View>
+        )}
 
         {/* Property Info */}
         <View style={[styles.card, { backgroundColor: cardBgColor, borderColor }]}>
@@ -481,27 +427,23 @@ export default function TenantLeaseDetailScreen() {
           <>
             <TouchableOpacity
               style={[styles.primaryButton, { backgroundColor: successColor }]}
-              onPress={handleSign}
+              onPress={handleDownload}
               disabled={isProcessing}
+              accessibilityRole="button"
             >
-              {isProcessing ? (
-                <ActivityIndicator color="#fff" />
-              ) : (
-                <>
-                  <MaterialCommunityIcons name="pen" size={20} color="#fff" />
-                  <ThemedText style={styles.primaryButtonText}>Sign Lease</ThemedText>
-                </>
-              )}
+              <MaterialCommunityIcons name="download" size={20} color="#fff" />
+              <ThemedText style={styles.primaryButtonText}>Download Lease</ThemedText>
             </TouchableOpacity>
 
             <TouchableOpacity
               style={[styles.secondaryButton, { borderColor }]}
-              onPress={handleUploadSigned}
+              onPress={handleEmailLandlord}
               disabled={isProcessing}
+              accessibilityRole="button"
             >
-              <MaterialCommunityIcons name="upload" size={20} color={primaryColor} />
+              <MaterialCommunityIcons name="email-outline" size={20} color={primaryColor} />
               <ThemedText style={[styles.secondaryButtonText, { color: primaryColor }]}>
-                Upload Signed Copy
+                Email Signed Copy to Landlord
               </ThemedText>
             </TouchableOpacity>
 
@@ -529,7 +471,7 @@ export default function TenantLeaseDetailScreen() {
           <View style={[styles.signedBadge, { backgroundColor: `${successColor}20` }]}>
             <MaterialCommunityIcons name="check-circle" size={20} color={successColor} />
             <ThemedText style={[styles.signedText, { color: successColor }]}>
-              Signed (v{lease?.version || 2}) — awaiting landlord countersign
+              Signed copy received — waiting for your landlord to finalize
             </ThemedText>
           </View>
         )}
@@ -592,46 +534,6 @@ export default function TenantLeaseDetailScreen() {
         </View>
       </Modal>
 
-      {/* Sign Modal */}
-      <Modal visible={showSignModal} transparent animationType="fade">
-        <View style={styles.modalOverlay}>
-          <View style={[styles.modalContent, { backgroundColor: cardBgColor }]}>
-            <ThemedText style={[styles.modalTitle, { color: textColor }]}>Sign Lease</ThemedText>
-            <ThemedText style={[styles.modalMessage, { color: secondaryTextColor }]}>
-              By signing, you agree to all terms and conditions outlined in this lease agreement.
-            </ThemedText>
-
-            <TextInput
-              style={[styles.signatureInput, { backgroundColor: bgColor, borderColor, color: textColor }]}
-              placeholder="Enter your full name"
-              placeholderTextColor={secondaryTextColor}
-              value={signature}
-              onChangeText={setSignature}
-              autoCapitalize="words"
-            />
-
-            <View style={styles.modalButtons}>
-              <TouchableOpacity
-                style={[styles.modalButton, { backgroundColor: borderColor }]}
-                onPress={() => {
-                  setShowSignModal(false);
-                  setSignature('');
-                }}
-              >
-                <ThemedText style={[styles.modalButtonText, { color: textColor }]}>Cancel</ThemedText>
-              </TouchableOpacity>
-
-              <TouchableOpacity
-                style={[styles.modalButton, { backgroundColor: successColor }]}
-                onPress={confirmSign}
-              >
-                <ThemedText style={[styles.modalButtonText, { color: '#fff' }]}>Sign</ThemedText>
-              </TouchableOpacity>
-            </View>
-          </View>
-        </View>
-      </Modal>
-
     </ThemedView>
   );
 }
@@ -639,6 +541,30 @@ export default function TenantLeaseDetailScreen() {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
+  },
+  stepRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  stepNumber: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 1,
+  },
+  stepNumberText: {
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  stepText: {
+    flex: 1,
+    fontSize: 15,
+    lineHeight: 22,
   },
   centerContent: {
     justifyContent: 'center',

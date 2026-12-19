@@ -1,11 +1,12 @@
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { useFocusEffect } from '@react-navigation/native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
 import {
   ActivityIndicator,
   Alert,
   Image,
+  Linking,
   Modal,
   ScrollView,
   StyleSheet,
@@ -22,6 +23,7 @@ import { useColorScheme } from '@/hooks/use-color-scheme';
 import { useTenantStore } from '@/store/tenantStore';
 import { usePropertyStore } from '@/store/propertyStore';
 import { useAuthStore } from '@/store/authStore';
+import messageService from '@/services/messageService';
 import {
   DbTransaction,
   DbLease,
@@ -37,8 +39,14 @@ import {
 } from '@/lib/supabase';
 import * as DocumentPicker from 'expo-document-picker';
 import { LeaseManageDialog, LeaseManageAction } from '@/components/lease-manage-dialog';
+import { EndLeaseSheet } from '@/components/end-lease-sheet';
+import { RentPaymentsToVerify } from '@/components/rent-payments-to-verify';
+import { DocumentsCard } from '@/components/documents-card';
+import { NoticeComposeSheet } from '@/components/notice-compose-sheet';
+import { PostedNotices } from '@/components/posted-notices';
 import { exportTransactionsToExcel } from '@/utils/excelExport';
 import { fmtShortDate, fmtDate, toISODateLocal, isOpenEndedDate } from '@/lib/dateUtils';
+import { resolveTenantLogin } from '@/lib/tenantLogin';
 
 interface CoTenant {
   id: string;
@@ -54,6 +62,67 @@ const PAYMENT_CATEGORIES = [
   { key: 'other', label: 'Other', color: '#a855f7', active: false },
 ];
 
+// Ledger filters. "Other" collects every category that isn't rent/maintenance/utility
+// (garage, parking, other…) so nothing is hidden.
+const LEDGER_FILTERS = [
+  { key: 'all', label: 'All' },
+  { key: 'rent', label: 'Rent' },
+  { key: 'maintenance', label: 'Maintenance' },
+  { key: 'utility', label: 'Utility' },
+  { key: 'other', label: 'Other' },
+];
+const LEDGER_CATEGORY_LABELS: Record<string, string> = {
+  rent: 'Rent',
+  maintenance: 'Maintenance',
+  utility: 'Utility',
+  garage: 'Garage',
+  parking: 'Parking',
+  other: 'Other',
+};
+const LEDGER_PREVIEW_COUNT = 8;
+
+type TenantMaintenanceRow = {
+  id: string;
+  title: string | null;
+  category: string | null;
+  status: string;
+  created_at: string;
+};
+const MAINTENANCE_PREVIEW_COUNT = 5;
+const MAINTENANCE_OPEN_STATUSES = ['new', 'under_review', 'in_progress', 'waiting_vendor'];
+const MAINTENANCE_STATUS_LABELS: Record<string, string> = {
+  new: 'New',
+  under_review: 'Under review',
+  in_progress: 'In progress',
+  waiting_vendor: 'Waiting on vendor',
+  resolved: 'Resolved',
+  cancelled: 'Cancelled',
+};
+const ledgerBucket = (category: string) =>
+  category === 'rent' || category === 'maintenance' || category === 'utility' ? category : 'other';
+/** Parse a YYYY-MM-DD date as a local date (new Date('2026-12-12') is UTC and shows a day early). */
+const parseLedgerDate = (value: string) => {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(value || '');
+  return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : new Date(value);
+};
+const formatMoney = (n: number) =>
+  `$${(Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+// Compact display date for the hero stats: "Dec 12, 2026".
+const displayDate = (value: string) => {
+  const d = parseLedgerDate(value);
+  return isNaN(d.getTime())
+    ? value
+    : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+};
+const initialsOf = (name: string) =>
+  name
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map(part => part[0]?.toUpperCase() || '')
+    .join('') || '?';
+
 export default function TenantDetailScreen() {
   const colorScheme = useColorScheme();
   const router = useRouter();
@@ -63,7 +132,11 @@ export default function TenantDetailScreen() {
   const { getPropertyById, getUnitById } = usePropertyStore();
   const { user } = useAuthStore();
 
-  const [selectedCategory, setSelectedCategory] = useState('rent');
+  const [selectedCategory, setSelectedCategory] = useState('all');
+  const [ledgerShowAll, setLedgerShowAll] = useState(false);
+  const [maintenanceRequests, setMaintenanceRequests] = useState<TenantMaintenanceRow[]>([]);
+  const [loadingMaintenance, setLoadingMaintenance] = useState(true);
+  const [maintenanceShowAll, setMaintenanceShowAll] = useState(false);
   const [transactions, setTransactions] = useState<DbTransaction[]>([]);
   const [loadingTransactions, setLoadingTransactions] = useState(true);
   const [coTenants, setCoTenants] = useState<CoTenant[]>([]);
@@ -78,6 +151,13 @@ export default function TenantDetailScreen() {
   const [deleteDialogVisible, setDeleteDialogVisible] = useState(false);
   const [deleteDialogLoading, setDeleteDialogLoading] = useState(false);
   const [currentLease, setCurrentLease] = useState<DbLease | null>(null);
+  const [leaseReloadKey, setLeaseReloadKey] = useState(0);
+  const [showEndLeaseSheet, setShowEndLeaseSheet] = useState(false);
+  const [openingChat, setOpeningChat] = useState(false);
+  // Landlord notices: the hero "Notice" button only appears once the feature is set up.
+  const [noticeOpen, setNoticeOpen] = useState(false);
+  const [noticesKey, setNoticesKey] = useState(0);
+  const [noticesAvailable, setNoticesAvailable] = useState(false);
   const [leaseLoading, setLeaseLoading] = useState(false);
   const [leaseManageDialog, setLeaseManageDialog] = useState<{
     visible: boolean;
@@ -109,6 +189,80 @@ export default function TenantDetailScreen() {
     useCallback(() => {
       loadTransactions();
     }, [loadTransactions])
+  );
+
+  // The tenant's login (auth user) id; tenants.user_id can't be trusted on its own (see
+  // lib/tenantLogin). Shared with the New Message screen.
+  const resolveTenantUserId = useCallback(async (): Promise<{ userId: string | null; propertyId: string | null }> => {
+    if (!id) return { userId: null, propertyId: null };
+    return resolveTenantLogin(id, user?.id);
+  }, [id, user?.id]);
+
+  // Maintenance requests raised by (or for) this tenant at their property.
+  // maintenance_requests.tenant_id is the tenant's login id, not the tenants row id.
+  const loadMaintenance = useCallback(async () => {
+    if (!id) return;
+    setLoadingMaintenance(true);
+    try {
+      const { userId: tenantUserId, propertyId: tenantPropertyId } = await resolveTenantUserId();
+      if (!tenantUserId) {
+        setMaintenanceRequests([]);
+        return;
+      }
+      let query = supabase
+        .from('maintenance_requests')
+        .select('id, title, category, status, created_at')
+        .eq('tenant_id', tenantUserId)
+        .order('created_at', { ascending: false });
+      if (tenantPropertyId) query = query.eq('property_id', tenantPropertyId);
+      const { data, error } = await query;
+      if (error) {
+        console.error('Error loading tenant maintenance requests:', error);
+        setMaintenanceRequests([]);
+        return;
+      }
+      setMaintenanceRequests((data as TenantMaintenanceRow[]) || []);
+    } catch (error) {
+      console.error('Error loading tenant maintenance requests:', error);
+      setMaintenanceRequests([]);
+    } finally {
+      setLoadingMaintenance(false);
+    }
+  }, [id, resolveTenantUserId]);
+
+  // Open (or create) the in-app conversation with this tenant.
+  const handleMessageTenant = async () => {
+    if (!user?.id || !tenantData || openingChat) return;
+    setOpeningChat(true);
+    try {
+      const { userId: tenantUserId, propertyId: tenantPropertyId } = await resolveTenantUserId();
+      if (!tenantUserId) {
+        Alert.alert(
+          'Account not activated',
+          "This tenant hasn't signed up yet. They need to create an account before you can message them."
+        );
+        return;
+      }
+      const conversation = await messageService.getOrCreateConversation(
+        tenantPropertyId || tenantData.propertyId,
+        tenantUserId,
+        user.id,
+        [tenantData.firstName, tenantData.lastName].filter(Boolean).join(' ').trim() || 'Tenant',
+        user.name || 'Landlord'
+      );
+      router.push(`/chat/${conversation.id}`);
+    } catch (error) {
+      console.error('Error opening conversation:', error);
+      Alert.alert('Could not open chat', 'Please try again.');
+    } finally {
+      setOpeningChat(false);
+    }
+  };
+
+  useFocusEffect(
+    useCallback(() => {
+      loadMaintenance();
+    }, [loadMaintenance])
   );
 
   useEffect(() => {
@@ -169,11 +323,16 @@ export default function TenantDetailScreen() {
       try {
         const leases = await fetchLeasesByProperty(tenantData.propertyId);
         const unitId = tenantData.unitId ?? null;
-        const match = leases.find(l => {
-          if (l.status === 'terminated') return false;
-          if (unitId) return l.unit_id === unitId;
-          return !l.unit_id;
-        }) ?? null;
+        // Prefer the lease that is actually assigned to this tenant; fall back to the
+        // property/unit match for leases that were never linked to a tenant record.
+        const match =
+          leases.find(l => l.status !== 'terminated' && l.tenant_id === id) ??
+          leases.find(l => {
+            if (l.status === 'terminated') return false;
+            if (unitId) return l.unit_id === unitId;
+            return !l.unit_id;
+          }) ??
+          null;
         setCurrentLease(match);
       } catch {
         setCurrentLease(null);
@@ -182,7 +341,7 @@ export default function TenantDetailScreen() {
       }
     };
     loadLease();
-  }, [tenantData?.propertyId, tenantData?.unitId]);
+  }, [id, tenantData?.propertyId, tenantData?.unitId, leaseReloadKey]);
 
   const handleUploadLease = async () => {
     if (!tenantData || !user?.id) return;
@@ -332,23 +491,72 @@ export default function TenantDetailScreen() {
     return summary;
   }, [periodFilteredTransactions]);
 
+  // Ledger: rows for the selected filter (newest first), counts per filter and totals.
+  const ledgerRows = useMemo(
+    () =>
+      transactions
+        .filter(t => selectedCategory === 'all' || ledgerBucket(t.category) === selectedCategory)
+        .slice()
+        .sort(
+          (a, b) =>
+            (b.date || '').localeCompare(a.date || '') || (b.created_at || '').localeCompare(a.created_at || '')
+        ),
+    [transactions, selectedCategory]
+  );
+
+  const ledgerCounts = useMemo(() => {
+    const counts: Record<string, number> = { all: transactions.length, rent: 0, maintenance: 0, utility: 0, other: 0 };
+    transactions.forEach(t => {
+      counts[ledgerBucket(t.category)] += 1;
+    });
+    return counts;
+  }, [transactions]);
+
+  const ledgerTotals = useMemo(() => {
+    let received = 0;
+    let spent = 0;
+    let unpaid = 0;
+    ledgerRows.forEach(t => {
+      const amount = Number(t.amount) || 0;
+      if (t.status !== 'paid') unpaid += amount;
+      else if (t.type === 'income') received += amount;
+      else spent += amount;
+    });
+    return { received, spent, unpaid };
+  }, [ledgerRows]);
+
+  const visibleLedgerRows = ledgerShowAll ? ledgerRows : ledgerRows.slice(0, LEDGER_PREVIEW_COUNT);
+
   // Resolve unit (apartment) and room (sub-unit) from authoritative link data
   const resolvedUnitId = linkData?.unit_id || tenantData?.unitId;
   const unitObj = resolvedUnitId ? getUnitById(resolvedUnitId) : null;
-  const unitDisplayName = unitObj?.name ? `Unit ${unitObj.name}` : null;
+  // Hide the auto-created "Main Unit" placeholder and avoid "Unit Unit 5".
+  const unitDisplayName = (() => {
+    const n = (unitObj?.name || '').trim();
+    if (!n || /^main unit$/i.test(n)) return null;
+    return /^(unit|apt|apartment|suite)\b/i.test(n) ? n : `Unit ${n}`;
+  })();
 
   const resolvedSubUnitId = linkData?.sub_unit_id;
   const subUnitObj = resolvedSubUnitId && unitObj
     ? unitObj.subUnits?.find(s => s.id === resolvedSubUnitId)
     : null;
-  const roomName = subUnitObj?.name || tenantData?.unitName || null;
-
-  const propertyType = property?.propertyType;
+  // Room: from the link, else the store, else the "Unit - Room" name saved on the tenant record.
+  const roomName = (() => {
+    const raw =
+      subUnitObj?.name ||
+      tenantData?.subUnitName ||
+      (tenantData?.unitName && tenantData.unitName.includes(' - ')
+        ? tenantData.unitName.split(' - ').slice(1).join(' - ')
+        : null);
+    if (!raw) return null;
+    return /^room\b/i.test(raw.trim()) ? raw.trim() : `Room ${raw.trim()}`;
+  })();
 
   // Format tenant data for display
   const tenant = tenantData ? {
     id: tenantData.id,
-    name: `${tenantData.firstName} ${tenantData.lastName}`,
+    name: [tenantData.firstName, tenantData.lastName].filter(Boolean).join(' ').trim() || 'Tenant',
     email: tenantData.email,
     phone: tenantData.phone,
     propertyName: property?.name || property?.address1 || 'Unknown Property',
@@ -426,12 +634,17 @@ export default function TenantDetailScreen() {
   if (!tenant) {
     return (
       <ThemedView style={[styles.container, { backgroundColor: bgColor }]}>
-        <View style={[styles.header, { paddingTop: insets.top + 12, borderBottomColor: borderColor }]}>
-          <TouchableOpacity onPress={() => router.back()}>
+        <View style={[styles.header, { paddingTop: insets.top + 4, borderBottomColor: borderColor }]}>
+          <TouchableOpacity
+            style={styles.headerIconBtn}
+            onPress={() => router.back()}
+            accessibilityRole="button"
+            accessibilityLabel="Go back"
+          >
             <MaterialCommunityIcons name="arrow-left" size={24} color={textColor} />
           </TouchableOpacity>
           <ThemedText style={[styles.headerTitle, { color: textColor }]}>Tenant Details</ThemedText>
-          <View style={{ width: 24 }} />
+          <View style={styles.headerIconBtn} />
         </View>
         <View style={styles.loadingContainer}>
           <ThemedText style={[styles.loadingText, { color: secondaryTextColor }]}>
@@ -442,20 +655,71 @@ export default function TenantDetailScreen() {
     );
   }
 
+  const heroInitials = initialsOf(tenant.name);
+  const scheduledEndDate =
+    currentLease?.termination_date && currentLease.status !== 'terminated' ? currentLease.termination_date : null;
+  const startsInFuture =
+    !!tenant.startDate &&
+    /^\d{4}-\d{2}-\d{2}/.test(tenant.startDate) &&
+    tenant.startDate.slice(0, 10) > toISODateLocal(new Date());
+  const heroStatus =
+    tenantData?.status === 'inactive'
+      ? { label: 'Past tenant', color: '#9BA1A6' }
+      : scheduledEndDate
+        ? { label: `Ending ${displayDate(scheduledEndDate)}`, color: '#D97706' }
+        : startsInFuture
+          ? { label: `Moves in ${displayDate(tenant.startDate!)}`, color: '#2563EB' }
+          : { label: 'Active', color: '#059669' };
+
+  const detailRows: {
+    icon: ComponentProps<typeof MaterialCommunityIcons>['name'];
+    label: string;
+    value: string;
+  }[] = [];
+  if (tenant.phone) detailRows.push({ icon: 'phone-outline', label: 'Phone', value: tenant.phone });
+  if (tenant.email) detailRows.push({ icon: 'email-outline', label: 'Email', value: tenant.email });
+  if (property?.name && property.name.trim() !== (property.address1 || '').trim()) {
+    detailRows.push({ icon: 'home-city-outline', label: 'Property', value: property.name });
+  }
+  if (tenant.unitDisplayName) detailRows.push({ icon: 'door', label: 'Unit', value: tenant.unitDisplayName });
+  if (tenant.roomName) detailRows.push({ icon: 'bed-outline', label: 'Room', value: tenant.roomName });
+  detailRows.push({ icon: 'map-marker-outline', label: 'Address', value: tenant.address });
+
   return (
     <ThemedView style={[styles.container, { backgroundColor: bgColor }]}>
       {/* Header */}
-      <View style={[styles.header, { paddingTop: insets.top + 12, borderBottomColor: borderColor }]}>
-        <TouchableOpacity onPress={() => router.back()}>
-          <MaterialCommunityIcons name="arrow-left" size={24} color={textColor} />
-        </TouchableOpacity>
-        <ThemedText style={[styles.headerTitle, { color: textColor }]}>{tenant.name}</ThemedText>
+      <View style={[styles.header, { paddingTop: insets.top + 4, borderBottomColor: borderColor }]}>
         <View style={styles.headerActions}>
-          <TouchableOpacity onPress={handleDelete}>
-            <MaterialCommunityIcons name="delete-outline" size={24} color={textColor} />
+          <TouchableOpacity
+            style={styles.headerIconBtn}
+            onPress={() => router.back()}
+            accessibilityRole="button"
+            accessibilityLabel="Go back"
+          >
+            <MaterialCommunityIcons name="arrow-left" size={24} color={textColor} />
           </TouchableOpacity>
-          <TouchableOpacity onPress={handleEdit}>
-            <MaterialCommunityIcons name="pencil-outline" size={24} color={textColor} />
+          {/* Spacer keeps the title centred against the two right-hand actions */}
+          <View style={styles.headerIconBtn} />
+        </View>
+        <ThemedText style={[styles.headerTitle, { color: textColor }]} numberOfLines={1}>
+          Tenant Details
+        </ThemedText>
+        <View style={styles.headerActions}>
+          <TouchableOpacity
+            style={styles.headerIconBtn}
+            onPress={handleEdit}
+            accessibilityRole="button"
+            accessibilityLabel="Edit tenant"
+          >
+            <MaterialCommunityIcons name="pencil-outline" size={22} color={textColor} />
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={styles.headerIconBtn}
+            onPress={handleDelete}
+            accessibilityRole="button"
+            accessibilityLabel="Delete tenant"
+          >
+            <MaterialCommunityIcons name="trash-can-outline" size={22} color={textColor} />
           </TouchableOpacity>
         </View>
       </View>
@@ -472,96 +736,142 @@ export default function TenantDetailScreen() {
               <Image source={{ uri: tenant.profilePicture }} style={styles.heroAvatar} />
             ) : (
               <View style={[styles.heroAvatarPlaceholder, { backgroundColor: isDark ? '#222428' : '#EDEDEF' }]}>
-                <ThemedText style={[styles.heroAvatarInitial, { color: primaryColor }]}>
-                  {tenant.name.charAt(0).toUpperCase()}
-                </ThemedText>
+                <ThemedText style={[styles.heroAvatarInitial, { color: textColor }]}>{heroInitials}</ThemedText>
               </View>
             )}
             <View style={styles.heroMeta}>
-              <ThemedText style={[styles.heroName, { color: textColor }]}>{tenant.name}</ThemedText>
-              <ThemedText style={[styles.heroLocation, { color: secondaryTextColor }]} numberOfLines={1}>
-                {tenant.propertyName}
-                {tenant.unitDisplayName ? `  ·  ${tenant.unitDisplayName}` : ''}
-                {tenant.roomName ? `  ·  ${tenant.roomName}` : ''}
+              <ThemedText style={[styles.heroName, { color: textColor }]} numberOfLines={1}>
+                {tenant.name}
+              </ThemedText>
+              <View style={[styles.heroStatusPill, { backgroundColor: isDark ? '#222428' : '#F2F2F4' }]}>
+                <View style={[styles.heroStatusDot, { backgroundColor: heroStatus.color }]} />
+                <ThemedText style={[styles.heroStatusText, { color: textColor }]}>{heroStatus.label}</ThemedText>
+              </View>
+              <ThemedText style={[styles.heroLocation, { color: secondaryTextColor }]} numberOfLines={2}>
+                {[property?.address1 || tenant.propertyName, tenant.unitDisplayName, tenant.roomName]
+                  .filter(Boolean)
+                  .join(' · ')}
               </ThemedText>
             </View>
+          </View>
+
+          {/* Quick contact: in-app message + email */}
+          <View style={styles.heroActions}>
+            <TouchableOpacity
+              style={[styles.heroActionBtn, { borderColor, opacity: openingChat ? 0.6 : 1 }]}
+              onPress={handleMessageTenant}
+              disabled={openingChat}
+              accessibilityRole="button"
+              accessibilityLabel={`Message ${tenant.name}`}
+              accessibilityState={{ busy: openingChat, disabled: openingChat }}
+            >
+              {openingChat ? (
+                <ActivityIndicator size="small" color={textColor} />
+              ) : (
+                <MaterialCommunityIcons name="message-text-outline" size={18} color={textColor} />
+              )}
+              <ThemedText style={[styles.heroActionText, { color: textColor }]}>Message</ThemedText>
+            </TouchableOpacity>
+            {!!tenant.email && (
+              <TouchableOpacity
+                style={[styles.heroActionBtn, { borderColor }]}
+                onPress={() => Linking.openURL(`mailto:${tenant.email}`)}
+                accessibilityRole="button"
+                accessibilityLabel={`Email ${tenant.name}`}
+              >
+                <MaterialCommunityIcons name="email-outline" size={18} color={textColor} />
+                <ThemedText style={[styles.heroActionText, { color: textColor }]}>Email</ThemedText>
+              </TouchableOpacity>
+            )}
+            {noticesAvailable && (
+              <TouchableOpacity
+                style={[styles.heroActionBtn, { borderColor }]}
+                onPress={() => setNoticeOpen(true)}
+                accessibilityRole="button"
+                accessibilityLabel={`Send a notice to ${tenant.name}`}
+              >
+                <MaterialCommunityIcons name="bell-alert-outline" size={18} color={textColor} />
+                <ThemedText style={[styles.heroActionText, { color: textColor }]}>Notice</ThemedText>
+              </TouchableOpacity>
+            )}
           </View>
 
           {/* Key stats strip */}
           <View style={[styles.heroStats, { borderTopColor: borderColor }]}>
             <View style={styles.heroStat}>
-              <ThemedText style={[styles.heroStatValue, { color: primaryColor }]}>
-                {tenant.rentAmount != null ? `$${tenant.rentAmount.toLocaleString()}` : 'N/A'}
+              <ThemedText style={[styles.heroStatValue, { color: textColor }]} numberOfLines={1}>
+                {tenant.rentAmount != null ? `$${Number(tenant.rentAmount).toLocaleString()}` : '—'}
               </ThemedText>
-              <ThemedText style={[styles.heroStatLabel, { color: secondaryTextColor }]}>Monthly Rent</ThemedText>
+              <ThemedText style={[styles.heroStatLabel, { color: secondaryTextColor }]}>Rent / month</ThemedText>
             </View>
             <View style={[styles.heroStatDivider, { backgroundColor: borderColor }]} />
             <View style={styles.heroStat}>
-              <ThemedText style={[styles.heroStatValue, { color: textColor }]}>
-                {tenant.startDate ? fmtShortDate(tenant.startDate) : 'N/A'}
+              <ThemedText style={[styles.heroStatValue, { color: textColor }]} numberOfLines={1}>
+                {tenant.startDate ? displayDate(tenant.startDate) : '—'}
               </ThemedText>
-              <ThemedText style={[styles.heroStatLabel, { color: secondaryTextColor }]}>Lease Start</ThemedText>
+              <ThemedText style={[styles.heroStatLabel, { color: secondaryTextColor }]}>Lease start</ThemedText>
             </View>
             <View style={[styles.heroStatDivider, { backgroundColor: borderColor }]} />
             <View style={styles.heroStat}>
-              <ThemedText style={[styles.heroStatValue, { color: textColor }]}>
-                {isOpenEndedDate(tenant.endDate) ? 'Month-to-Month' : tenant.endDate ? fmtShortDate(tenant.endDate) : 'N/A'}
+              <ThemedText style={[styles.heroStatValue, { color: textColor }]} numberOfLines={1}>
+                {isOpenEndedDate(tenant.endDate) ? 'Monthly' : tenant.endDate ? displayDate(tenant.endDate) : '—'}
               </ThemedText>
-              <ThemedText style={[styles.heroStatLabel, { color: secondaryTextColor }]}>Lease End</ThemedText>
+              <ThemedText style={[styles.heroStatLabel, { color: secondaryTextColor }]}>Lease end</ThemedText>
             </View>
           </View>
         </View>
 
-        {/* Tenant Info Card */}
+        {/* Notices posted to this tenant (+ the compose sheet behind the hero "Notice" button) */}
+        {!!id && !!tenantData?.propertyId && (
+          <>
+            <PostedNotices
+              propertyId={tenantData.propertyId}
+              tenantRecordId={id}
+              reloadKey={noticesKey}
+              onAvailabilityChange={setNoticesAvailable}
+              style={styles.noticesCard}
+            />
+            <NoticeComposeSheet
+              visible={noticeOpen}
+              onClose={() => setNoticeOpen(false)}
+              propertyId={tenantData.propertyId}
+              tenantRecordId={id}
+              tenantName={tenant.name}
+              rentAmount={tenant.rentAmount != null ? Number(tenant.rentAmount) : null}
+              onSent={() => setNoticesKey((k) => k + 1)}
+            />
+            {/* Files shared with this tenant (and property-wide ones); hidden until set up */}
+            <DocumentsCard
+              propertyId={tenantData.propertyId}
+              tenantRecordId={id}
+              tenantName={tenant.name}
+              style={styles.noticesCard}
+            />
+          </>
+        )}
+
+        {/* Details */}
         <View style={[styles.card, { backgroundColor: cardBgColor, borderColor }]}>
-          <ThemedText style={[styles.cardTitle, { color: textColor }]}>Contact & Location</ThemedText>
+          <ThemedText style={[styles.cardTitle, { color: textColor, marginBottom: 4 }]}>Details</ThemedText>
           <View style={styles.infoList}>
-            <View style={[styles.infoRow, { borderBottomColor: borderColor }]}>
-              <View style={styles.infoRowLeft}>
-                <MaterialCommunityIcons name="phone-outline" size={16} color={secondaryTextColor} />
-                <ThemedText style={[styles.infoLabel, { color: secondaryTextColor }]}>Phone</ThemedText>
-              </View>
-              <ThemedText style={[styles.infoValue, { color: textColor }]}>{tenant.phone || 'N/A'}</ThemedText>
-            </View>
-            <View style={[styles.infoRow, { borderBottomColor: borderColor }]}>
-              <View style={styles.infoRowLeft}>
-                <MaterialCommunityIcons name="email-outline" size={16} color={secondaryTextColor} />
-                <ThemedText style={[styles.infoLabel, { color: secondaryTextColor }]}>Email</ThemedText>
-              </View>
-              <ThemedText style={[styles.infoValue, { color: textColor }]}>{tenant.email || 'N/A'}</ThemedText>
-            </View>
-            <View style={[styles.infoRow, { borderBottomColor: borderColor }]}>
-              <View style={styles.infoRowLeft}>
-                <MaterialCommunityIcons name="home-city-outline" size={16} color={secondaryTextColor} />
-                <ThemedText style={[styles.infoLabel, { color: secondaryTextColor }]}>Property</ThemedText>
-              </View>
-              <ThemedText style={[styles.infoValue, { color: textColor }]}>{tenant.propertyName}</ThemedText>
-            </View>
-            {(propertyType === 'multi_unit' || tenant.unitDisplayName) && (
-              <View style={[styles.infoRow, { borderBottomColor: borderColor }]}>
+            {detailRows.map((row, index) => (
+              <View
+                key={row.label}
+                style={[
+                  styles.infoRow,
+                  { borderBottomColor: borderColor },
+                  index === detailRows.length - 1 && { borderBottomWidth: 0 },
+                ]}
+              >
                 <View style={styles.infoRowLeft}>
-                  <MaterialCommunityIcons name="door" size={16} color={secondaryTextColor} />
-                  <ThemedText style={[styles.infoLabel, { color: secondaryTextColor }]}>Unit</ThemedText>
+                  <MaterialCommunityIcons name={row.icon} size={18} color={secondaryTextColor} />
+                  <ThemedText style={[styles.infoLabel, { color: secondaryTextColor }]}>{row.label}</ThemedText>
                 </View>
-                <ThemedText style={[styles.infoValue, { color: textColor }]}>{tenant.unitDisplayName || 'N/A'}</ThemedText>
+                <ThemedText style={[styles.infoValue, { color: textColor }]} numberOfLines={2} selectable>
+                  {row.value}
+                </ThemedText>
               </View>
-            )}
-            {tenant.roomName && (
-              <View style={[styles.infoRow, { borderBottomColor: borderColor }]}>
-                <View style={styles.infoRowLeft}>
-                  <MaterialCommunityIcons name="bed-outline" size={16} color={secondaryTextColor} />
-                  <ThemedText style={[styles.infoLabel, { color: secondaryTextColor }]}>Room</ThemedText>
-                </View>
-                <ThemedText style={[styles.infoValue, { color: textColor }]}>{tenant.roomName}</ThemedText>
-              </View>
-            )}
-            <View style={styles.infoRow}>
-              <View style={styles.infoRowLeft}>
-                <MaterialCommunityIcons name="map-marker-outline" size={16} color={secondaryTextColor} />
-                <ThemedText style={[styles.infoLabel, { color: secondaryTextColor }]}>Address</ThemedText>
-              </View>
-              <ThemedText style={[styles.infoValue, { color: textColor }]}>{tenant.address}</ThemedText>
-            </View>
+            ))}
           </View>
         </View>
 
@@ -699,178 +1009,363 @@ export default function TenantDetailScreen() {
 
         {/* Ledger */}
         <View style={[styles.card, { backgroundColor: cardBgColor, borderColor }]}>
-          <View style={styles.ledgerHeader}>
-            <ThemedText style={[styles.cardTitle, { color: textColor }]}>Ledger</ThemedText>
-            <View style={styles.ledgerActions}>
-              <TouchableOpacity 
-                style={styles.ledgerActionButton}
-                onPress={() => {
-                  if (!tenant || transactions.length === 0) {
-                    Alert.alert('No Data', 'No transactions to export');
-                    return;
-                  }
-                  exportTransactionsToExcel(transactions, tenant.name);
-                }}
-              >
-                <MaterialCommunityIcons name="download" size={20} color={secondaryTextColor} />
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.ledgerActionButton, { backgroundColor: '#10b981' }]}
-                onPress={() => {
-                  if (!tenant || !property) return;
-                  router.push({
-                    pathname: '/add-transaction',
-                    params: {
-                      type: 'income',
-                      category: 'rent',
-                      propertyId: tenantData?.propertyId,
-                      unitId: resolvedUnitId || undefined,
-                      subunitId: resolvedSubUnitId || undefined,
-                      tenantId: tenant.id,
-                      leaseId: currentLease?.id || undefined,
-                    },
-                  });
-                }}
-              >
-                <MaterialCommunityIcons name="cash-plus" size={20} color="#fff" />
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.ledgerActionButton, { backgroundColor: isDark ? '#26282C' : '#111315' }]}
-                onPress={() => {
-                  if (!tenant) return;
-                  router.push({
-                    pathname: '/add-transaction',
-                    params: {
-                      propertyId: tenantData?.propertyId,
-                      unitId: resolvedUnitId || undefined,
-                      subunitId: resolvedSubUnitId || undefined,
-                      tenantId: tenant.id,
-                      leaseId: currentLease?.id || undefined,
-                    },
-                  });
-                }}
-              >
-                <MaterialCommunityIcons name="plus" size={20} color="#fff" />
-              </TouchableOpacity>
+          <View style={styles.lgHeader}>
+            <View style={{ flex: 1 }}>
+              <ThemedText style={[styles.cardTitle, { color: textColor, marginBottom: 2 }]}>Ledger</ThemedText>
+              <ThemedText style={[styles.lgSubtitle, { color: secondaryTextColor }]}>
+                {transactions.length} {transactions.length === 1 ? 'transaction' : 'transactions'}
+              </ThemedText>
             </View>
+            <TouchableOpacity
+              style={[styles.lgIconButton, { borderColor }]}
+              onPress={() => {
+                if (!tenant || transactions.length === 0) {
+                  Alert.alert('No Data', 'No transactions to export');
+                  return;
+                }
+                exportTransactionsToExcel(transactions, tenant.name);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Export ledger to Excel"
+            >
+              <MaterialCommunityIcons name="tray-arrow-down" size={20} color={textColor} />
+            </TouchableOpacity>
           </View>
 
-          {/* Category Filters */}
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.categoryScroll}>
-            <View style={styles.categoryContainer}>
-              {PAYMENT_CATEGORIES.map((category) => (
+          {/* Rent this tenant reported paying, waiting for approval (hidden when none) */}
+          {!!id && <RentPaymentsToVerify tenantRecordId={id} onReviewed={loadTransactions} embedded />}
+
+          {/* Actions */}
+          <View style={styles.lgActions}>
+            <TouchableOpacity
+              style={[styles.lgPrimaryBtn, { backgroundColor: primaryColor }]}
+              onPress={() => {
+                if (!tenant || !property) return;
+                router.push({
+                  pathname: '/add-transaction',
+                  params: {
+                    type: 'income',
+                    category: 'rent',
+                    propertyId: tenantData?.propertyId,
+                    unitId: resolvedUnitId || undefined,
+                    subunitId: resolvedSubUnitId || undefined,
+                    tenantId: tenant.id,
+                    leaseId: currentLease?.id || undefined,
+                  },
+                });
+              }}
+              accessibilityRole="button"
+            >
+              <MaterialCommunityIcons name="cash-plus" size={18} color={onPrimaryColor} />
+              <ThemedText style={[styles.lgBtnText, { color: onPrimaryColor }]}>Record rent</ThemedText>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.lgSecondaryBtn, { borderColor }]}
+              onPress={() => {
+                if (!tenant) return;
+                router.push({
+                  pathname: '/add-transaction',
+                  params: {
+                    propertyId: tenantData?.propertyId,
+                    unitId: resolvedUnitId || undefined,
+                    subunitId: resolvedSubUnitId || undefined,
+                    tenantId: tenant.id,
+                    leaseId: currentLease?.id || undefined,
+                  },
+                });
+              }}
+              accessibilityRole="button"
+            >
+              <MaterialCommunityIcons name="plus" size={18} color={textColor} />
+              <ThemedText style={[styles.lgBtnText, { color: textColor }]}>Add transaction</ThemedText>
+            </TouchableOpacity>
+          </View>
+
+          {/* Filters */}
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.lgChips}>
+            {LEDGER_FILTERS.map((f) => {
+              const selected = selectedCategory === f.key;
+              return (
                 <TouchableOpacity
-                  key={category.key}
+                  key={f.key}
                   style={[
-                    styles.categoryButton,
-                    selectedCategory === category.key && {
-                      backgroundColor: isDark ? '#222428' : '#EDEDEF',
+                    styles.lgChip,
+                    {
+                      backgroundColor: selected ? primaryColor : 'transparent',
+                      borderColor: selected ? primaryColor : borderColor,
                     },
                   ]}
-                  onPress={() => setSelectedCategory(category.key)}
+                  onPress={() => {
+                    setSelectedCategory(f.key);
+                    setLedgerShowAll(false);
+                  }}
+                  accessibilityRole="tab"
+                  accessibilityState={{ selected }}
                 >
-                  <ThemedText
-                    style={[
-                      styles.categoryButtonText,
-                      {
-                        color:
-                          selectedCategory === category.key
-                            ? textColor
-                            : secondaryTextColor,
-                        fontWeight: selectedCategory === category.key ? '600' : '500',
-                      },
-                    ]}
-                  >
-                    {category.label}
+                  <ThemedText style={[styles.lgChipText, { color: selected ? onPrimaryColor : textColor }]}>
+                    {f.label}
+                  </ThemedText>
+                  <ThemedText style={[styles.lgChipCount, { color: selected ? onPrimaryColor : secondaryTextColor }]}>
+                    {ledgerCounts[f.key] ?? 0}
                   </ThemedText>
                 </TouchableOpacity>
-              ))}
-            </View>
+              );
+            })}
           </ScrollView>
 
-          {/* Ledger List */}
+          {/* Totals for the current filter */}
+          {!loadingTransactions && ledgerRows.length > 0 && (
+            <View style={[styles.lgTotals, { backgroundColor: bgColor }]}>
+              <View style={styles.lgTotal}>
+                <ThemedText style={[styles.lgTotalLabel, { color: secondaryTextColor }]}>Received</ThemedText>
+                <ThemedText style={[styles.lgTotalValue, { color: textColor }]}>{formatMoney(ledgerTotals.received)}</ThemedText>
+              </View>
+              <View style={[styles.lgTotalDivider, { backgroundColor: borderColor }]} />
+              <View style={styles.lgTotal}>
+                <ThemedText style={[styles.lgTotalLabel, { color: secondaryTextColor }]}>Spent</ThemedText>
+                <ThemedText style={[styles.lgTotalValue, { color: textColor }]}>{formatMoney(ledgerTotals.spent)}</ThemedText>
+              </View>
+              <View style={[styles.lgTotalDivider, { backgroundColor: borderColor }]} />
+              <View style={styles.lgTotal}>
+                <ThemedText style={[styles.lgTotalLabel, { color: secondaryTextColor }]}>Unpaid</ThemedText>
+                <ThemedText
+                  style={[
+                    styles.lgTotalValue,
+                    { color: ledgerTotals.unpaid > 0 ? (isDark ? '#F87171' : '#DC2626') : textColor },
+                  ]}
+                >
+                  {formatMoney(ledgerTotals.unpaid)}
+                </ThemedText>
+              </View>
+            </View>
+          )}
+
+          {/* List */}
           {loadingTransactions ? (
-            <View style={styles.emptyLedger}>
-              <ActivityIndicator size="large" color="#137fec" />
-              <ThemedText style={[styles.emptyLedgerSubtitle, { color: secondaryTextColor }]}>
-                Loading transactions...
+            <View style={styles.lgEmpty}>
+              <ActivityIndicator size="small" color={secondaryTextColor} />
+              <ThemedText style={[styles.lgEmptyText, { color: secondaryTextColor }]}>Loading transactions…</ThemedText>
+            </View>
+          ) : ledgerRows.length === 0 ? (
+            <View style={styles.lgEmpty}>
+              <View style={[styles.lgEmptyIcon, { backgroundColor: bgColor }]}>
+                <MaterialCommunityIcons name="receipt-text-outline" size={24} color={secondaryTextColor} />
+              </View>
+              <ThemedText style={[styles.lgEmptyTitle, { color: textColor }]}>
+                {selectedCategory === 'all'
+                  ? 'No transactions yet'
+                  : selectedCategory === 'rent'
+                  ? 'No rent payments yet'
+                  : `No ${(LEDGER_FILTERS.find(f => f.key === selectedCategory)?.label || '').toLowerCase()} transactions`}
+              </ThemedText>
+              <ThemedText style={[styles.lgEmptyText, { color: secondaryTextColor }]}>
+                {selectedCategory === 'all' || selectedCategory === 'rent'
+                  ? 'Use Record rent when this tenant pays, or Add transaction for anything else.'
+                  : selectedCategory === 'maintenance'
+                  ? 'Maintenance costs show here once recorded. Requests are listed under Maintenance below.'
+                  : 'Transactions in this category will show up here.'}
               </ThemedText>
             </View>
           ) : (
-            <>
-              {transactions.filter(t => t.category === selectedCategory).length === 0 ? (
-                <View style={styles.emptyLedger}>
-                  <MaterialCommunityIcons name="receipt-text-outline" size={64} color={secondaryTextColor} />
-                  <ThemedText style={[styles.emptyLedgerTitle, { color: textColor }]}>
-                    No transactions found
-                  </ThemedText>
-                  <ThemedText style={[styles.emptyLedgerSubtitle, { color: secondaryTextColor }]}>
-                    There are no transactions for the selected category.
-                  </ThemedText>
-                </View>
-              ) : (
-                <View style={styles.transactionsList}>
-                  {transactions
-                    .filter(t => t.category === selectedCategory)
-                    .map((transaction) => (
-                      <View key={transaction.id} style={[styles.transactionRow, { borderBottomColor: borderColor }]}>
-                        <View style={styles.transactionLeft}>
-                          <ThemedText style={[styles.transactionDate, { color: textColor }]}>
-                            {new Date(transaction.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}
-                          </ThemedText>
-                          <ThemedText style={[styles.transactionDesc, { color: secondaryTextColor }]}>
-                            {transaction.description || transaction.category}
-                          </ThemedText>
-                        </View>
-                        <View style={styles.transactionRight}>
+            <View>
+              {visibleLedgerRows.map((t, index) => {
+                const isIncome = t.type === 'income';
+                const d = parseLedgerDate(t.date);
+                const monthKey = `${d.getFullYear()}-${d.getMonth()}`;
+                const prev = index > 0 ? parseLedgerDate(visibleLedgerRows[index - 1].date) : null;
+                const showMonth = !prev || `${prev.getFullYear()}-${prev.getMonth()}` !== monthKey;
+                const amount = Number(t.amount) || 0;
+                const categoryLabel = LEDGER_CATEGORY_LABELS[t.category] || 'Other';
+                const title =
+                  t.description?.trim() ||
+                  (t.category === 'rent' && isIncome ? 'Rent payment' : `${categoryLabel} ${isIncome ? 'income' : 'expense'}`);
+                const meta = [
+                  d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
+                  selectedCategory === 'all' ? categoryLabel : null,
+                  t.vendor || null,
+                ].filter(Boolean).join(' · ');
+                const overRent =
+                  t.category === 'rent' && isIncome && !!tenantData?.rentAmount && amount > tenantData.rentAmount
+                    ? amount - tenantData.rentAmount
+                    : 0;
+
+                return (
+                  <View key={t.id}>
+                    {showMonth && (
+                      <ThemedText style={[styles.lgMonth, { color: secondaryTextColor }]}>
+                        {d.toLocaleDateString('en-US', { month: 'long', year: 'numeric' }).toUpperCase()}
+                      </ThemedText>
+                    )}
+                    <TouchableOpacity
+                      style={[styles.lgRow, { borderTopColor: borderColor }, showMonth && { borderTopWidth: 0 }]}
+                      onPress={() => router.push(`/transaction-detail?id=${t.id}` as any)}
+                      accessibilityRole="button"
+                      accessibilityLabel={`${title}, ${isIncome ? 'received' : 'spent'} ${formatMoney(amount)}, ${meta}${t.status !== 'paid' ? `, ${t.status}` : ''}`}
+                    >
+                      <View style={[styles.lgRowIcon, { backgroundColor: bgColor }]}>
+                        <MaterialCommunityIcons
+                          name={isIncome ? 'arrow-bottom-left' : 'arrow-top-right'}
+                          size={18}
+                          color={textColor}
+                        />
+                      </View>
+                      <View style={styles.lgRowMain}>
+                        <ThemedText style={[styles.lgRowTitle, { color: textColor }]} numberOfLines={1}>
+                          {title}
+                        </ThemedText>
+                        <ThemedText style={[styles.lgRowMeta, { color: secondaryTextColor }]} numberOfLines={1}>
+                          {meta}
+                        </ThemedText>
+                      </View>
+                      <View style={styles.lgRowRight}>
+                        <ThemedText
+                          style={[styles.lgAmount, { color: isIncome ? (isDark ? '#34D399' : '#059669') : textColor }]}
+                        >
+                          {isIncome ? '+' : '−'}{formatMoney(amount)}
+                        </ThemedText>
+                        {t.status !== 'paid' ? (
                           <ThemedText
                             style={[
-                              styles.transactionAmount,
-                              { color: transaction.type === 'income' ? '#10b981' : '#ef4444' }
-                            ]}
-                          >
-                            {transaction.type === 'income' ? '+' : '-'}${transaction.amount.toFixed(2)}
-                          </ThemedText>
-                          {transaction.category === 'rent' &&
-                            transaction.type === 'income' &&
-                            !!tenantData?.rentAmount &&
-                            transaction.amount > tenantData.rentAmount && (
-                              <ThemedText style={styles.overpaidNote}>
-                                +${(transaction.amount - tenantData.rentAmount).toFixed(2)} over rent
-                              </ThemedText>
-                            )}
-                          <View style={[
-                            styles.transactionStatus,
-                            {
-                              backgroundColor:
-                                transaction.status === 'paid' ? '#dcfce7'
-                                  : transaction.status === 'overdue' ? '#fee2e2'
-                                  : '#fef3c7',
-                            },
-                          ]}>
-                            <ThemedText style={[
-                              styles.transactionStatusText,
+                              styles.lgStatus,
                               {
                                 color:
-                                  transaction.status === 'paid' ? '#10b981'
-                                    : transaction.status === 'overdue' ? '#ef4444'
-                                    : '#f59e0b',
+                                  t.status === 'overdue'
+                                    ? (isDark ? '#F87171' : '#DC2626')
+                                    : (isDark ? '#FBBF24' : '#B45309'),
                               },
-                            ]}>
-                              {transaction.status}
-                            </ThemedText>
-                          </View>
-                        </View>
+                            ]}
+                          >
+                            {t.status === 'overdue' ? 'Overdue' : 'Pending'}
+                          </ThemedText>
+                        ) : overRent > 0 ? (
+                          <ThemedText style={[styles.lgStatus, { color: secondaryTextColor }]}>
+                            {formatMoney(overRent)} over rent
+                          </ThemedText>
+                        ) : null}
                       </View>
-                    ))}
-                </View>
+                    </TouchableOpacity>
+                  </View>
+                );
+              })}
+
+              {ledgerRows.length > LEDGER_PREVIEW_COUNT && (
+                <TouchableOpacity
+                  style={[styles.lgShowAll, { borderColor }]}
+                  onPress={() => setLedgerShowAll(v => !v)}
+                  accessibilityRole="button"
+                >
+                  <ThemedText style={[styles.lgShowAllText, { color: textColor }]}>
+                    {ledgerShowAll ? 'Show less' : `Show all ${ledgerRows.length}`}
+                  </ThemedText>
+                  <MaterialCommunityIcons
+                    name={ledgerShowAll ? 'chevron-up' : 'chevron-down'}
+                    size={18}
+                    color={textColor}
+                  />
+                </TouchableOpacity>
               )}
-            </>
+            </View>
           )}
         </View>
 
-        {/* Lease Section */}
-        {user?.role === 'landlord' && (
+        {/* Maintenance requests */}
+        <View style={[styles.card, { backgroundColor: cardBgColor, borderColor }]}>
+          <ThemedText style={[styles.cardTitle, { color: textColor, marginBottom: 2 }]}>Maintenance</ThemedText>
+          <ThemedText style={[styles.lgSubtitle, { color: secondaryTextColor }]}>
+            {(() => {
+              const open = maintenanceRequests.filter(r => MAINTENANCE_OPEN_STATUSES.includes(r.status)).length;
+              const total = maintenanceRequests.length;
+              if (total === 0) return 'Requests from this tenant';
+              return `${open} open · ${total} total`;
+            })()}
+          </ThemedText>
+
+          {loadingMaintenance ? (
+            <View style={styles.lgEmpty}>
+              <ActivityIndicator size="small" color={secondaryTextColor} />
+            </View>
+          ) : maintenanceRequests.length === 0 ? (
+            <View style={styles.lgEmpty}>
+              <View style={[styles.lgEmptyIcon, { backgroundColor: bgColor }]}>
+                <MaterialCommunityIcons name="wrench-outline" size={22} color={secondaryTextColor} />
+              </View>
+              <ThemedText style={[styles.lgEmptyText, { color: secondaryTextColor }]}>
+                No maintenance requests from this tenant.
+              </ThemedText>
+            </View>
+          ) : (
+            <View style={{ marginTop: 8 }}>
+              {(maintenanceShowAll
+                ? maintenanceRequests
+                : maintenanceRequests.slice(0, MAINTENANCE_PREVIEW_COUNT)
+              ).map((r, index) => {
+                const isOpen = MAINTENANCE_OPEN_STATUSES.includes(r.status);
+                const meta = [
+                  r.category ? r.category.charAt(0).toUpperCase() + r.category.slice(1) : null,
+                  new Date(r.created_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
+                ].filter(Boolean).join(' · ');
+                const statusLabel = MAINTENANCE_STATUS_LABELS[r.status] || r.status;
+                return (
+                  <TouchableOpacity
+                    key={r.id}
+                    style={[styles.lgRow, { borderTopColor: borderColor }, index === 0 && { borderTopWidth: 0 }]}
+                    onPress={() => router.push({ pathname: '/landlord-maintenance-detail', params: { id: r.id } })}
+                    accessibilityRole="button"
+                    accessibilityLabel={`${r.title || 'Maintenance request'}, ${statusLabel}, ${meta}`}
+                  >
+                    <View style={[styles.lgRowIcon, { backgroundColor: bgColor }]}>
+                      <MaterialCommunityIcons
+                        name={isOpen ? 'wrench-outline' : 'check'}
+                        size={18}
+                        color={isOpen ? textColor : secondaryTextColor}
+                      />
+                    </View>
+                    <View style={styles.lgRowMain}>
+                      <ThemedText style={[styles.lgRowTitle, { color: textColor }]} numberOfLines={1}>
+                        {r.title?.trim() || 'Maintenance request'}
+                      </ThemedText>
+                      <ThemedText style={[styles.lgRowMeta, { color: secondaryTextColor }]} numberOfLines={1}>
+                        {meta}
+                      </ThemedText>
+                    </View>
+                    <View style={[styles.mxStatus, { backgroundColor: bgColor }]}>
+                      {isOpen && (
+                        <View style={[styles.mxStatusDot, { backgroundColor: isDark ? '#FBBF24' : '#D97706' }]} />
+                      )}
+                      <ThemedText
+                        style={[styles.mxStatusText, { color: isOpen ? textColor : secondaryTextColor }]}
+                        numberOfLines={1}
+                      >
+                        {statusLabel}
+                      </ThemedText>
+                    </View>
+                    <MaterialCommunityIcons name="chevron-right" size={18} color={secondaryTextColor} />
+                  </TouchableOpacity>
+                );
+              })}
+
+              {maintenanceRequests.length > MAINTENANCE_PREVIEW_COUNT && (
+                <TouchableOpacity
+                  style={[styles.lgShowAll, { borderColor }]}
+                  onPress={() => setMaintenanceShowAll(v => !v)}
+                  accessibilityRole="button"
+                >
+                  <ThemedText style={[styles.lgShowAllText, { color: textColor }]}>
+                    {maintenanceShowAll ? 'Show less' : `Show all ${maintenanceRequests.length}`}
+                  </ThemedText>
+                  <MaterialCommunityIcons
+                    name={maintenanceShowAll ? 'chevron-up' : 'chevron-down'}
+                    size={18}
+                    color={textColor}
+                  />
+                </TouchableOpacity>
+              )}
+            </View>
+          )}
+        </View>
+
+        {/* Lease Section (landlord, or the manager of this tenant's property) */}
+        {(user?.role === 'landlord' || user?.role === 'manager') && (
           <View style={[styles.section, { backgroundColor: cardBgColor, borderColor }]}>
             <View style={styles.sectionHeader}>
               <MaterialCommunityIcons name="file-document-outline" size={18} color={primaryColor} />
@@ -921,6 +1416,59 @@ export default function TenantDetailScreen() {
                     </TouchableOpacity>
                   )}
                 </View>
+
+                {/* End lease early / scheduled end */}
+                {['active', 'signed_pending_move_in'].includes(currentLease.status) && (
+                  currentLease.termination_date ? (
+                    <TouchableOpacity
+                      style={[styles.endLeaseNote, { borderColor }]}
+                      onPress={() => router.push(`/lease-detail?id=${currentLease.id}` as any)}
+                      accessibilityRole="button"
+                    >
+                      <MaterialCommunityIcons name="calendar-remove-outline" size={18} color={textColor} />
+                      <ThemedText style={[styles.endLeaseNoteText, { color: textColor }]}>
+                        Ending early on {fmtDate(currentLease.termination_date)}
+                      </ThemedText>
+                      <MaterialCommunityIcons name="chevron-right" size={18} color={secondaryTextColor} />
+                    </TouchableOpacity>
+                  ) : (
+                    <TouchableOpacity
+                      style={[styles.endLeaseBtn, { borderColor: isDark ? '#F87171' : '#DC2626' }]}
+                      onPress={() => setShowEndLeaseSheet(true)}
+                      accessibilityRole="button"
+                      accessibilityLabel="End lease early"
+                    >
+                      <MaterialCommunityIcons name="calendar-remove-outline" size={18} color={isDark ? '#F87171' : '#DC2626'} />
+                      <ThemedText style={[styles.endLeaseBtnText, { color: isDark ? '#F87171' : '#DC2626' }]}>
+                        End lease early
+                      </ThemedText>
+                    </TouchableOpacity>
+                  )
+                )}
+
+                <EndLeaseSheet
+                  visible={showEndLeaseSheet}
+                  leaseId={currentLease.id}
+                  tenantName={tenantData ? `${tenantData.firstName} ${tenantData.lastName}`.trim() : undefined}
+                  propertyLabel={currentLease.form_data?.unitAddress
+                    ? `${currentLease.form_data.unitAddress.streetNumber} ${currentLease.form_data.unitAddress.streetName}`.trim()
+                    : undefined}
+                  leaseStartDate={currentLease.effective_date}
+                  leaseEndDate={currentLease.expiry_date}
+                  onClose={() => setShowEndLeaseSheet(false)}
+                  onDone={(result) => {
+                    setShowEndLeaseSheet(false);
+                    setLeaseReloadKey(k => k + 1);
+                    if (user?.id) useTenantStore.getState().loadFromSupabase(user.id);
+                    Alert.alert(
+                      result === 'ended' ? 'Lease ended' : 'Lease end scheduled',
+                      result === 'ended'
+                        ? 'The tenant no longer has access to this home. The lease stays in your records.'
+                        : 'The lease will end automatically on the date you chose. The tenant has been notified.',
+                      result === 'ended' ? [{ text: 'OK', onPress: () => router.back() }] : undefined
+                    );
+                  }}
+                />
               </>
             ) : (
               <TouchableOpacity
@@ -1048,9 +1596,9 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 16,
-    paddingBottom: 12,
-    borderBottomWidth: 1,
+    paddingHorizontal: 6,
+    paddingBottom: 6,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
   headerTitle: {
     fontSize: 18,
@@ -1061,7 +1609,12 @@ const styles = StyleSheet.create({
   headerActions: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+  },
+  headerIconBtn: {
+    width: 44,
+    height: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   scrollView: {
     flex: 1,
@@ -1080,53 +1633,84 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 14,
-    padding: 18,
+    paddingHorizontal: 16,
+    paddingTop: 16,
+    paddingBottom: 14,
   },
   heroAvatar: {
-    width: 72,
-    height: 72,
-    borderRadius: 36,
+    width: 64,
+    height: 64,
+    borderRadius: 32,
   },
   heroAvatarPlaceholder: {
-    width: 72,
-    height: 72,
-    borderRadius: 36,
+    width: 64,
+    height: 64,
+    borderRadius: 32,
     justifyContent: 'center',
     alignItems: 'center',
   },
   heroAvatarInitial: {
-    fontSize: 30,
+    fontSize: 22,
+    lineHeight: 28,
     fontWeight: '700',
+    letterSpacing: 0.5,
   },
   heroMeta: {
     flex: 1,
-    gap: 4,
+    gap: 6,
   },
   heroName: {
     fontSize: 20,
+    lineHeight: 26,
     fontWeight: '700',
   },
-  heroLocation: {
-    fontSize: 13,
-  },
-  heroBadge: {
+  heroStatusPill: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 5,
+    gap: 6,
     alignSelf: 'flex-start',
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 20,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 999,
   },
-  heroBadgeDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
-    backgroundColor: '#16a34a',
+  heroStatusDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
   },
-  heroBadgeText: {
-    fontSize: 11,
-    fontWeight: '700',
+  heroStatusText: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '600',
+  },
+  heroLocation: {
+    fontSize: 14,
+    lineHeight: 20,
+  },
+  heroActions: {
+    flexDirection: 'row',
+    gap: 10,
+    paddingHorizontal: 16,
+    paddingBottom: 16,
+  },
+  heroActionBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    minHeight: 44,
+    borderRadius: 10,
+    borderWidth: 1,
+  },
+  heroActionText: {
+    fontSize: 15,
+    fontWeight: '600',
+  },
+  noticesCard: {
+    borderRadius: 12,
+    marginTop: 0,
+    marginBottom: 16,
   },
   heroStats: {
     flexDirection: 'row',
@@ -1136,23 +1720,26 @@ const styles = StyleSheet.create({
     flex: 1,
     alignItems: 'center',
     paddingVertical: 14,
+    paddingHorizontal: 4,
     gap: 2,
   },
   heroStatValue: {
-    fontSize: 16,
+    fontSize: 15,
+    lineHeight: 20,
     fontWeight: '700',
   },
   heroStatLabel: {
-    fontSize: 11,
+    fontSize: 12,
+    lineHeight: 16,
   },
   heroStatDivider: {
     width: 1,
-    marginVertical: 10,
+    marginVertical: 12,
   },
   infoRowLeft: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    gap: 8,
   },
   card: {
     borderRadius: 12,
@@ -1172,8 +1759,9 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
+    minHeight: 48,
     paddingVertical: 12,
-    borderBottomWidth: 1,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
   infoLabel: {
     fontSize: 14,
@@ -1434,6 +2022,119 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '600',
   },
+  mxStatus: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 10,
+    maxWidth: 130,
+  },
+  mxStatusDot: { width: 6, height: 6, borderRadius: 3 },
+  mxStatusText: { fontSize: 12, fontWeight: '600' },
+  lgHeader: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  lgSubtitle: { fontSize: 13, marginTop: 2 },
+  lgIconButton: {
+    width: 44,
+    height: 44,
+    borderRadius: 12,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  lgActions: { flexDirection: 'row', gap: 10, marginTop: 14 },
+  lgPrimaryBtn: {
+    flex: 1,
+    minHeight: 44,
+    borderRadius: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  lgSecondaryBtn: {
+    flex: 1,
+    minHeight: 44,
+    borderRadius: 12,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  lgBtnText: { fontSize: 15, fontWeight: '600' },
+  lgChips: { gap: 8, paddingTop: 14, paddingBottom: 4 },
+  lgChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    height: 34,
+    paddingHorizontal: 12,
+    borderRadius: 17,
+    borderWidth: 1,
+  },
+  lgChipText: { fontSize: 14, fontWeight: '600' },
+  lgChipCount: { fontSize: 13, fontWeight: '500' },
+  lgTotals: { flexDirection: 'row', alignItems: 'center', borderRadius: 12, paddingVertical: 12, marginTop: 12 },
+  lgTotal: { flex: 1, alignItems: 'center' },
+  lgTotalLabel: { fontSize: 12, fontWeight: '500' },
+  lgTotalValue: { fontSize: 15, fontWeight: '700', marginTop: 2 },
+  lgTotalDivider: { width: 1, height: 28 },
+  lgMonth: { fontSize: 12, fontWeight: '600', letterSpacing: 0.6, marginTop: 18, marginBottom: 4 },
+  lgRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingVertical: 12,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  lgRowIcon: { width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center' },
+  lgRowMain: { flex: 1, minWidth: 0 },
+  lgRowTitle: { fontSize: 15, fontWeight: '500' },
+  lgRowMeta: { fontSize: 13, marginTop: 2 },
+  lgRowRight: { alignItems: 'flex-end', maxWidth: '45%' },
+  lgAmount: { fontSize: 15, fontWeight: '600', fontVariant: ['tabular-nums'] },
+  lgStatus: { fontSize: 12, fontWeight: '600', marginTop: 2 },
+  lgShowAll: {
+    marginTop: 8,
+    minHeight: 44,
+    borderWidth: 1,
+    borderRadius: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+  },
+  lgShowAllText: { fontSize: 14, fontWeight: '600' },
+  lgEmpty: { alignItems: 'center', paddingVertical: 28, paddingHorizontal: 12, gap: 8 },
+  lgEmptyIcon: { width: 48, height: 48, borderRadius: 24, alignItems: 'center', justifyContent: 'center', marginBottom: 4 },
+  lgEmptyTitle: { fontSize: 16, fontWeight: '600', textAlign: 'center' },
+  lgEmptyText: { fontSize: 14, lineHeight: 20, textAlign: 'center' },
+  endLeaseBtn: {
+    marginHorizontal: 16,
+    marginBottom: 16,
+    minHeight: 44,
+    borderWidth: 1.5,
+    borderRadius: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+  },
+  endLeaseBtnText: { fontSize: 15, fontWeight: '600' },
+  endLeaseNote: {
+    marginHorizontal: 16,
+    marginBottom: 16,
+    minHeight: 44,
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  endLeaseNoteText: { flex: 1, fontSize: 14, fontWeight: '500' },
   leaseActionsRow: {
     flexDirection: 'row',
     gap: 10,

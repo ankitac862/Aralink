@@ -131,6 +131,7 @@ interface OntarioLeaseWizardState {
   // Property/tenant context
   propertyId: string | null;
   unitId: string | null;
+  subUnitId: string | null; // Room (sub-unit) the lease is for, if any
   tenantId: string | null;
   personType: 'tenant' | 'applicant' | null; // Track if selected person is tenant or applicant
   applicationId: string | null; // Store application ID if it's an applicant
@@ -207,6 +208,7 @@ export const useOntarioLeaseStore = create<OntarioLeaseWizardState>((set, get) =
   
   propertyId: null,
   unitId: null,
+  subUnitId: null,
   tenantId: null,
   personType: null,
   applicationId: null,
@@ -317,7 +319,8 @@ export const useOntarioLeaseStore = create<OntarioLeaseWizardState>((set, get) =
   setPropertyContext: (context) => {
     set({ 
       propertyId: context.propertyId || null, 
-      unitId: context.unitId || null, 
+      unitId: context.unitId || null,
+      subUnitId: context.subUnitId || null,
       tenantId: context.tenantId || null,
       propertyContext: context,
     });
@@ -361,7 +364,7 @@ export const useOntarioLeaseStore = create<OntarioLeaseWizardState>((set, get) =
   },
   
   saveDraft: async (userId) => {
-    const { formData, propertyId, unitId, tenantId, personType, applicationId, draftLeaseId } = get();
+    const { formData, propertyId, unitId, subUnitId, tenantId, personType, applicationId, draftLeaseId } = get();
     
     if (!propertyId) {
       set({ error: 'Property ID is required' });
@@ -377,6 +380,7 @@ export const useOntarioLeaseStore = create<OntarioLeaseWizardState>((set, get) =
           form_data: formData,
           property_id: propertyId,
           unit_id: unitId || undefined,
+          sub_unit_id: subUnitId || undefined,
           tenant_id: personType === 'tenant' ? tenantId || undefined : undefined,
           application_id: personType === 'applicant' ? applicationId || undefined : undefined,
           effective_date: formData.tenancyStartDate || undefined,
@@ -391,6 +395,7 @@ export const useOntarioLeaseStore = create<OntarioLeaseWizardState>((set, get) =
           user_id: userId,
           property_id: propertyId,
           unit_id: unitId || undefined,
+          sub_unit_id: subUnitId || undefined,
           tenant_id: personType === 'tenant' ? tenantId || undefined : undefined,
           application_id: personType === 'applicant' ? applicationId || undefined : undefined,
           status: 'draft',
@@ -441,6 +446,12 @@ export const useOntarioLeaseStore = create<OntarioLeaseWizardState>((set, get) =
       draftLeaseId: lease.id,
       propertyId: lease.property_id,
       unitId: lease.unit_id || null,
+      subUnitId: lease.sub_unit_id || null,
+      propertyContext: {
+        propertyId: lease.property_id,
+        unitId: lease.unit_id || undefined,
+        subUnitId: lease.sub_unit_id || undefined,
+      },
       tenantId: lease.tenant_id || null,
       applicationId: lease.application_id || null,
       personType: lease.application_id ? 'applicant' : lease.tenant_id ? 'tenant' : null,
@@ -477,7 +488,7 @@ export const useOntarioLeaseStore = create<OntarioLeaseWizardState>((set, get) =
   },
   
   generateLease: async (userId) => {
-    const { formData, propertyId, unitId, tenantId, personType, applicationId, draftLeaseId } = get();
+    const { formData, propertyId, unitId, subUnitId, tenantId, personType, applicationId, draftLeaseId } = get();
     
     if (!propertyId) {
       set({ error: 'Property ID is required' });
@@ -495,6 +506,7 @@ export const useOntarioLeaseStore = create<OntarioLeaseWizardState>((set, get) =
           user_id: userId,
           property_id: propertyId,
           unit_id: unitId || undefined,
+          sub_unit_id: subUnitId || undefined,
           tenant_id: personType === 'tenant' ? tenantId || undefined : undefined,
           application_id: personType === 'applicant' ? applicationId || undefined : undefined,
           status: 'draft',
@@ -544,7 +556,7 @@ export const useOntarioLeaseStore = create<OntarioLeaseWizardState>((set, get) =
    * Generate official PDF with XFA template (with automatic fallback)
    */
   generateOfficialPdf: async (userId) => {
-    const { formData, propertyId, unitId, tenantId, personType, applicationId, draftLeaseId } = get();
+    const { formData, propertyId, unitId, subUnitId, tenantId, personType, applicationId, draftLeaseId } = get();
     
     if (!propertyId) {
       return { success: false, error: 'Property ID is required' };
@@ -561,6 +573,7 @@ export const useOntarioLeaseStore = create<OntarioLeaseWizardState>((set, get) =
           user_id: userId,
           property_id: propertyId,
           unit_id: unitId || undefined,
+          sub_unit_id: subUnitId || undefined,
           tenant_id: personType === 'tenant' ? tenantId || undefined : undefined,
           application_id: personType === 'applicant' ? applicationId || undefined : undefined,
           status: 'draft',
@@ -714,18 +727,22 @@ export const useOntarioLeaseStore = create<OntarioLeaseWizardState>((set, get) =
     }
 
     let activeLeaseId: string = leaseIdToSend;
+    let recipientEmail = tenantEmail;
     console.log('📤 Sending lease:', activeLeaseId);
-    
+
     set({ isLoading: true, error: null });
-    
+
     try {
-      // Applicant flow: send invitation link to primary applicant for sign/download/re-upload
+      // Applicant flow: resolve the applicant's email (and invite them to create an account if
+      // they don't have one), then send the lease through send-lease like any other tenant.
       if (personType === 'applicant' && applicationId) {
-        console.log('📨 Using invitation-based send flow for applicant');
+        console.log('📨 Preparing applicant lease send');
 
         const { data: application, error: applicationError } = await supabase
           .from('applications')
-          .select('id, applicant_name, applicant_email, property_id, properties(name, address1)')
+          // applications has two FKs to properties (property_id and current_property_id for
+          // transfers), so the embed must name which one or PostgREST rejects it (PGRST201).
+          .select('id, user_id, applicant_name, applicant_email, property_id, properties!applications_property_id_fkey(name, address1)')
           .eq('id', applicationId)
           .single();
 
@@ -761,50 +778,39 @@ export const useOntarioLeaseStore = create<OntarioLeaseWizardState>((set, get) =
             ? (propsRel[0]?.name || propsRel[0]?.address1 || null)
             : (propsRel?.name || propsRel?.address1 || null);
 
-          const invitationResult = await handleInviteBasedLeaseSigning({
-            applicationId,
-            leaseId: activeLeaseId,
-            propertyId: propertyId || application.property_id,
-            applicantEmail: tenantEmail || application.applicant_email,
-            applicantName: application.applicant_name || formData.tenantNames?.[0] || 'Applicant',
-            propertyName: propertyNameFromData || propertyNameFromForm || 'Property',
-          landlordName: landlordProfile?.full_name || landlordProfile?.name || 'Your Landlord',
-        });
+        recipientEmail = tenantEmail || application.applicant_email;
 
-        if (invitationResult?.success) {
-          const emailed = invitationResult.emailSent === true;
-          console.log(emailed ? '✅ Applicant invitation email sent' : '✅ Lease sent (email may need manual share)');
-          set({
-            isLoading: false,
-            isSent: true,
-            error: emailed ? null : (invitationResult.emailWarning || 'Email not delivered — share activation link manually.'),
-          });
-          return {
-            success: true,
-            status: 'sent',
-            emailSent: emailed,
-            notificationSent: true,
-            leaseId: activeLeaseId,
-          } as SendLeaseResponse & { leaseId: string };
+        // Applicants without an account also get an account-activation email. Everyone then gets
+        // the lease itself by email (PDF + "reply with the signed copy") via send-lease below.
+        if (!(application as any).user_id) {
+          try {
+            await handleInviteBasedLeaseSigning({
+              applicationId,
+              leaseId: activeLeaseId,
+              propertyId: propertyId || application.property_id,
+              applicantEmail: recipientEmail || application.applicant_email,
+              applicantName: application.applicant_name || formData.tenantNames?.[0] || 'Applicant',
+              propertyName: propertyNameFromData || propertyNameFromForm || 'Property',
+              landlordName: landlordProfile?.full_name || landlordProfile?.name || 'Your Landlord',
+              applicantUserId: null,
+            });
+          } catch (inviteError) {
+            // The lease email below still goes out; the applicant can sign up from the invite later.
+            console.warn('⚠️ Applicant account invitation failed (lease will still be emailed):', inviteError);
+          }
         }
-
-        set({
-          isLoading: false,
-          error: 'Failed to send applicant invitation',
-        });
-        return { success: false, error: 'Failed to send applicant invitation' };
       }
 
       console.log('📨 Calling sendLeaseApi with:', {
         activeLeaseId,
-        tenantEmail,
+        recipientEmail,
         propertyId,
         applicationId,
         tenantId,
       });
 
       let result = await sendLeaseApi(activeLeaseId, {
-        tenantEmail,
+        tenantEmail: recipientEmail,
         propertyId: propertyId || undefined,
         applicationId: applicationId || undefined,
         tenantId: tenantId || undefined,
@@ -836,7 +842,7 @@ export const useOntarioLeaseStore = create<OntarioLeaseWizardState>((set, get) =
           activeLeaseId = fallbackLease.id;
           set({ draftLeaseId: fallbackLease.id });
           result = await sendLeaseApi(activeLeaseId, {
-            tenantEmail,
+            tenantEmail: recipientEmail,
             propertyId: propertyId || undefined,
             applicationId: applicationId || undefined,
             tenantId: tenantId || undefined,
@@ -877,7 +883,7 @@ export const useOntarioLeaseStore = create<OntarioLeaseWizardState>((set, get) =
   },
   
   uploadLease: async (uri, userId) => {
-    const { propertyId, unitId, tenantId, personType, applicationId, draftLeaseId } = get();
+    const { propertyId, unitId, subUnitId, tenantId, personType, applicationId, draftLeaseId } = get();
     
     if (!propertyId) {
       set({ error: 'Property ID is required' });
@@ -895,6 +901,7 @@ export const useOntarioLeaseStore = create<OntarioLeaseWizardState>((set, get) =
           user_id: userId,
           property_id: propertyId,
           unit_id: unitId || undefined,
+          sub_unit_id: subUnitId || undefined,
           tenant_id: personType === 'tenant' ? tenantId || undefined : undefined,
           application_id: personType === 'applicant' ? applicationId || undefined : undefined,
           status: 'uploaded',
@@ -944,6 +951,7 @@ export const useOntarioLeaseStore = create<OntarioLeaseWizardState>((set, get) =
       formData: getDefaultFormData(),
       propertyId: null,
       unitId: null,
+      subUnitId: null,
       tenantId: null,
       personType: null,
       applicationId: null,

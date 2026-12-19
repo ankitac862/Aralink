@@ -216,7 +216,9 @@ export default function LeaseWizardStep6() {
         
         Alert.alert(
           'Lease Sent',
-          `Your lease has been sent to the tenant.${result.emailSent ? ' An email notification was sent.' : ''}`,
+          result.emailSent
+            ? 'The lease was emailed to the tenant with the PDF attached. When they email back the signed copy, open the lease and tap "Upload Signed Lease".'
+            : `The lease is available to the tenant in the app, but the email could not be delivered${(result as any).emailWarning ? ` (${(result as any).emailWarning})` : ''}. When you receive the signed copy, open the lease and tap "Upload Signed Lease".`,
           [
             {
               text: 'View Lease Details',

@@ -1,166 +1,189 @@
 import React, { useEffect, useState } from 'react';
-import {
-  StyleSheet,
-  View,
-  TouchableOpacity,
-  FlatList,
-  ActivityIndicator,
-} from 'react-native';
+import { StyleSheet, View, TouchableOpacity, FlatList, ActivityIndicator, Alert } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
-import { useColorScheme } from '@/hooks/use-color-scheme';
+import { ChatAvatar, ChatHeader, EmptyState, useChatColors } from '@/components/messaging/chat-ui';
 import messageService from '@/services/messageService';
 import { useAuthStore } from '@/store/authStore';
 import { supabase } from '@/lib/supabase';
 
-interface Landlord {
+interface LandlordContact {
+  key: string;
   id: string;
   email: string;
   name: string;
+  avatarUrl?: string;
+  propertyId: string;
+  propertyLabel: string;
+  relationship: 'tenant' | 'applicant';
+  role: 'landlord' | 'manager';
 }
 
+const ROLE_LABELS: Record<LandlordContact['role'], string> = {
+  landlord: 'Landlord',
+  manager: 'Property manager',
+};
+
+// Applicants whose application reached these stages may message the landlord before
+// they become a tenant (no tenant_property_links / tenants row exists until move-in).
+const MESSAGEABLE_APPLICATION_STATUSES = [
+  'approved',
+  'lease_ready',
+  'lease_sent',
+  'lease_signed',
+  'move_in_approved',
+];
+
 export default function TenantStartChatScreen() {
-  const colorScheme = useColorScheme();
   const insets = useSafeAreaInsets();
   const router = useRouter();
+  const c = useChatColors();
   const { user } = useAuthStore();
 
-  const [landlords, setLandlords] = useState<Landlord[]>([]);
+  const [contacts, setContacts] = useState<LandlordContact[]>([]);
   const [loading, setLoading] = useState(true);
-  const [messagingId, setMessagingId] = useState<string | null>(null);
+  const [messagingKey, setMessagingKey] = useState<string | null>(null);
 
-  const isDark = colorScheme === 'dark';
-  const bgColor = isDark ? '#0B0B0C' : '#F2F2F4';
-  const cardBgColor = isDark ? '#1A1B1E' : '#FFFFFF';
-  const textPrimaryColor = isDark ? '#FFFFFF' : '#111315';
-  const textSecondaryColor = isDark ? '#9BA1A6' : '#6E7377';
-  const borderColor = isDark ? '#26282C' : '#E5E5E7';
-  const primaryColor = isDark ? '#FFFFFF' : '#111315';
-  const onPrimaryColor = isDark ? '#0B0B0C' : '#FFFFFF';
   useEffect(() => {
     loadLandlords();
-  }, []);
+  }, [user?.id]);
 
   const loadLandlords = async () => {
     try {
       setLoading(true);
       if (!user?.id) return;
 
-      console.log('🔍 Loading landlords for tenant:', user.id, user.email);
+      // The user's tenant records: by login id (set when they accept an invite) or by email
+      // (the landlord may have typed a different-case email). Escape LIKE wildcards.
+      const emailPattern = (user.email || '').trim().replace(/[\\%_]/g, (m) => `\\${m}`);
+      const [{ data: recordsByUser, error: tenantError }, { data: recordsByEmail }, { data: applications, error: applicationsError }] =
+        await Promise.all([
+          supabase.from('tenants').select('id, property_id').eq('user_id', user.id),
+          emailPattern
+            ? supabase.from('tenants').select('id, property_id').ilike('email', emailPattern)
+            : Promise.resolve({ data: [] as { id: string; property_id: string }[] }),
+          // Approved applications (applicant not yet converted to tenant)
+          supabase
+            .from('applications')
+            .select('property_id')
+            .eq('user_id', user.id)
+            .in('status', MESSAGEABLE_APPLICATION_STATUSES)
+            .not('property_id', 'is', null),
+        ]);
 
-      // Method 1: Try tenant_property_links first (newer method)
-      const { data: propertyLinks, error: linksError } = await supabase
-        .from('tenant_property_links')
-        .select(`
-          property_id,
-          properties (
-            id,
-            user_id,
-            name
-          )
-        `)
-        .eq('tenant_id', user.id)
-        .eq('status', 'active');
+      if (tenantError) console.error('Error fetching tenant records:', tenantError);
+      if (applicationsError) console.error('Error fetching applications:', applicationsError);
 
-      if (linksError) {
-        console.error('Error fetching tenant_property_links:', linksError);
-      }
+      const tenantRecords = [...(recordsByUser || []), ...(recordsByEmail || [])];
+      const recordIds = [...new Set(tenantRecords.map((r: any) => r.id).filter(Boolean))];
 
-      // Method 2: Also try tenants table (older method)
-      const { data: tenantRecords, error: tenantError } = await supabase
-        .from('tenants')
-        .select('id, property_id')
-        .eq('email', user.email);
+      // Active tenancy: tenant_property_links.tenant_id is the tenant RECORD id (tenants.id).
+      const { data: propertyLinks, error: linksError } = recordIds.length
+        ? await supabase.from('tenant_property_links').select('property_id').in('tenant_id', recordIds).eq('status', 'active')
+        : { data: [] as { property_id: string }[], error: null };
+      if (linksError) console.error('Error fetching tenant_property_links:', linksError);
 
-      if (tenantError) {
-        console.error('Error fetching tenant records:', tenantError);
-      }
+      // property id -> relationship (tenancy wins over application)
+      const relationships = new Map<string, 'tenant' | 'applicant'>();
+      (applications || []).forEach((row: any) => row.property_id && relationships.set(row.property_id, 'applicant'));
+      [...(propertyLinks || []), ...(tenantRecords || [])].forEach(
+        (row: any) => row.property_id && relationships.set(row.property_id, 'tenant')
+      );
 
-      // Combine property IDs from both sources
-      const propertyIds = new Set<string>();
-      
-      if (propertyLinks && propertyLinks.length > 0) {
-        console.log('✅ Found properties via tenant_property_links:', propertyLinks.length);
-        propertyLinks.forEach(link => {
-          if (link.property_id) propertyIds.add(link.property_id);
-        });
-      }
-
-      if (tenantRecords && tenantRecords.length > 0) {
-        console.log('✅ Found properties via tenants table:', tenantRecords.length);
-        tenantRecords.forEach(record => {
-          if (record.property_id) propertyIds.add(record.property_id);
-        });
-      }
-
-      if (propertyIds.size === 0) {
-        console.log('⚠️ No properties found for this tenant');
-        setLoading(false);
+      if (relationships.size === 0) {
+        setContacts([]);
         return;
       }
 
-      console.log('📍 Total unique properties:', propertyIds.size);
-
-      // Get landlords for these properties
-      const { data: properties, error: propError } = await supabase
+      const { data: propertyRows, error: propError } = await supabase
         .from('properties')
-        .select('id, user_id, name')
-        .in('id', Array.from(propertyIds));
+        .select('id, user_id, name, address1')
+        .in('id', Array.from(relationships.keys()));
 
       if (propError) {
         console.error('Error fetching properties:', propError);
-        setLoading(false);
         return;
       }
+      // Never offer a chat with yourself (a property you own).
+      const properties = (propertyRows || []).filter((p: any) => p.user_id !== user.id);
 
-      console.log('🏠 Properties data:', properties);
-      console.log('🏠 Properties with user_id:', properties?.filter(p => p.user_id));
-
-      // Get unique landlord IDs
-      const landlordIds = [...new Set(properties?.map((p) => p.user_id).filter(Boolean) || [])];
-
+      const landlordIds = [...new Set((properties || []).map((p: any) => p.user_id).filter(Boolean))];
       if (landlordIds.length === 0) {
-        console.log('⚠️ No landlords found for properties - properties may not have user_id set');
-        console.log('Properties without user_id:', properties?.filter(p => !p.user_id));
-        setLoading(false);
+        setContacts([]);
         return;
       }
 
-      console.log('👤 Fetching profiles for landlords:', landlordIds.length, landlordIds);
-
-      // Fetch their profiles
       const { data: profiles, error: profileError } = await supabase
         .from('profiles')
-        .select('id, email, full_name')
+        .select('id, email, full_name, avatar_url')
         .in('id', landlordIds);
 
-      console.log('📋 Profiles query result:', { profiles, profileError });
-
       if (profileError) {
-        console.error('❌ Error fetching profiles:', profileError);
-        setLoading(false);
+        console.error('Error fetching landlord profiles:', profileError);
         return;
       }
 
-      if (!profiles || profiles.length === 0) {
-        console.error('❌ No profiles returned! This is likely an RLS issue.');
-        console.error('Tried to fetch profiles for IDs:', landlordIds);
-        console.error('Current user:', user.id);
-        console.error('Check if profiles table RLS allows tenants to read landlord profiles');
+      // One row per property, so a tenant renting from (or applying to) several
+      // properties of the same landlord can pick which one the chat is about.
+      const list: LandlordContact[] = (properties || [])
+        .map((property: any) => {
+          const profile = (profiles || []).find((p: any) => p.id === property.user_id);
+          if (!profile) return null;
+          return {
+            key: `${profile.id}-${property.id}`,
+            id: profile.id,
+            email: profile.email,
+            name: profile.full_name || 'Landlord',
+            avatarUrl: profile.avatar_url || undefined,
+            propertyId: property.id,
+            propertyLabel: property.name || property.address1 || 'Property',
+            relationship: relationships.get(property.id) || 'tenant',
+            role: 'landlord' as const,
+          };
+        })
+        .filter(Boolean) as LandlordContact[];
+
+      // Property managers (property_collaborators). Tenants can't read that table directly,
+      // so this goes through the get_property_managers_for_tenant RPC. If the RPC isn't
+      // deployed yet the list simply shows landlords, exactly as before.
+      const { data: managers, error: managersError } = await supabase.rpc('get_property_managers_for_tenant', {
+        p_property_ids: (properties || []).map((p: any) => p.id),
+      });
+      if (managersError) {
+        if (managersError.code !== 'PGRST202') console.warn('Could not load property managers:', managersError);
+      } else {
+        (managers || []).forEach((m: any) => {
+          const property = (properties || []).find((p: any) => p.id === m.property_id);
+          // Skip if the manager is the owner, or already listed for this property.
+          if (!property || m.manager_id === property.user_id) return;
+          if (list.some((c) => c.id === m.manager_id && c.propertyId === m.property_id)) return;
+          list.push({
+            key: `${m.manager_id}-${m.property_id}`,
+            id: m.manager_id,
+            email: m.email,
+            name: m.full_name || 'Property manager',
+            avatarUrl: m.avatar_url || undefined,
+            propertyId: m.property_id,
+            propertyLabel: property.name || property.address1 || 'Property',
+            relationship: relationships.get(m.property_id) || 'tenant',
+            role: 'manager',
+          });
+        });
       }
 
-      const landlordList = (profiles || []).map((p) => ({
-        id: p.id,
-        email: p.email,
-        name: p.full_name || 'Landlord',
-      }));
+      // Group by property, landlord first.
+      list.sort(
+        (a, b) =>
+          a.propertyLabel.localeCompare(b.propertyLabel) ||
+          (a.role === b.role ? 0 : a.role === 'landlord' ? -1 : 1) ||
+          a.name.localeCompare(b.name)
+      );
 
-      console.log('✅ Found landlords:', landlordList.length);
-      setLandlords(landlordList);
+      setContacts(list);
     } catch (error) {
       console.error('❌ Error loading landlords:', error);
     } finally {
@@ -168,186 +191,105 @@ export default function TenantStartChatScreen() {
     }
   };
 
-  const handleStartChat = async (landlord: Landlord) => {
+  const handleStartChat = async (contact: LandlordContact) => {
     if (!user) return;
 
     try {
-      console.log('💬 Tenant starting chat with landlord:', {
-        tenantId: user.id,
-        tenantEmail: user.email,
-        landlordId: landlord.id,
-      });
-
-      setMessagingId(landlord.id);
-
-      // First, try to find tenant record in tenants table
-      let { data: tenantRecords } = await supabase
-        .from('tenants')
-        .select('id, property_id')
-        .eq('email', user.email)
-        .limit(1);
-
-      // If no tenant record exists, try to find via tenant_property_links
-      if (!tenantRecords || tenantRecords.length === 0) {
-        console.log('⚠️ No tenant record in tenants table, checking tenant_property_links...');
-        
-        // Get property link
-        const { data: propertyLinks } = await supabase
-          .from('tenant_property_links')
-          .select('property_id')
-          .eq('tenant_id', user.id)
-          .eq('status', 'active')
-          .limit(1);
-
-        if (!propertyLinks || propertyLinks.length === 0) {
-          throw new Error('No property assignment found');
-        }
-
-        // Create a tenant record for messaging purposes
-        const propertyLink = propertyLinks[0];
-        const { data: newTenant, error: createError } = await supabase
-          .from('tenants')
-          .insert({
-            email: user.email,
-            user_id: user.id,
-            property_id: propertyLink.property_id,
-            first_name: user.name?.split(' ')[0] || 'Tenant',
-            last_name: user.name?.split(' ').slice(1).join(' ') || '',
-            phone: '',
-          })
-          .select()
-          .single();
-
-        if (createError) {
-          console.error('Error creating tenant record:', createError);
-          throw createError;
-        }
-
-        console.log('✅ Created tenant record for messaging:', newTenant.id);
-        tenantRecords = [newTenant];
-      }
-
-      const tenantRecord = tenantRecords[0];
-
-      console.log('📧 Creating conversation with:', {
-        propertyId: tenantRecord.property_id,
-        tenantUserId: user.id,
-        landlordId: landlord.id,
-      });
-
+      setMessagingKey(contact.key);
+      // The contact (landlord or property manager) goes in the conversation's landlord slot —
+      // the same shape a manager-started chat already uses — so both sides land in one thread.
       const conversation = await messageService.getOrCreateConversation(
-        tenantRecord.property_id,
-        user.id, // Pass tenant's own user_id (current user)
-        landlord.id,
+        contact.propertyId,
+        user.id,
+        contact.id,
         user.name || user.email || 'Tenant',
-        landlord.name,
+        contact.name,
         undefined,
         undefined
       );
-
-      console.log('💬 Got conversation:', {
-        conversationId: conversation.id,
-      });
-
-      setMessagingId(null);
       router.push(`/chat/${conversation.id}`);
     } catch (error) {
-      setMessagingId(null);
       console.error('❌ Error starting chat:', error);
+      Alert.alert('Could not start chat', error instanceof Error ? error.message : 'Please try again.');
+    } finally {
+      setMessagingKey(null);
     }
   };
 
-  const renderLandlord = ({ item }: { item: Landlord }) => {
-    const isLoading = messagingId === item.id;
+  const renderContact = ({ item, index }: { item: LandlordContact; index: number }) => {
+    const isLoading = messagingKey === item.key;
+    const isFirst = index === 0;
+    const isLast = index === contacts.length - 1;
 
     return (
       <TouchableOpacity
         onPress={() => handleStartChat(item)}
-        disabled={isLoading}
+        disabled={!!messagingKey}
+        activeOpacity={0.6}
+        accessibilityRole="button"
+        accessibilityLabel={`Message ${item.name}, ${ROLE_LABELS[item.role]}, about ${item.propertyLabel}`}
         style={[
-          styles.landlordCard,
-          { backgroundColor: cardBgColor, opacity: isLoading ? 0.6 : 1 },
+          styles.row,
+          { backgroundColor: c.card, opacity: messagingKey && !isLoading ? 0.5 : 1 },
+          isFirst && styles.rowFirst,
+          isLast && styles.rowLast,
         ]}>
-        <View style={[styles.avatar, { backgroundColor: primaryColor + '20' }]}>
-          <MaterialCommunityIcons name="home" size={32} color={primaryColor} />
+        <ChatAvatar name={item.name} uri={item.avatarUrl} size={44} />
+        <View
+          style={[
+            styles.rowBody,
+            !isLast && { borderBottomColor: c.border, borderBottomWidth: StyleSheet.hairlineWidth },
+          ]}>
+          <View style={styles.rowText}>
+            <View style={styles.nameLine}>
+              <ThemedText numberOfLines={1} style={[styles.name, { color: c.textPrimary }]}>
+                {item.name}
+              </ThemedText>
+              {item.relationship === 'applicant' && (
+                <View style={[styles.chip, { backgroundColor: c.applicantBg }]}>
+                  <ThemedText style={[styles.chipText, { color: c.applicant }]}>Application</ThemedText>
+                </View>
+              )}
+            </View>
+            <ThemedText numberOfLines={1} style={[styles.secondary, { color: c.textSecondary }]}>
+              {ROLE_LABELS[item.role]} · {item.propertyLabel}
+            </ThemedText>
+          </View>
+          {isLoading ? (
+            <ActivityIndicator size="small" color={c.primary} />
+          ) : (
+            <MaterialCommunityIcons name="message-text-outline" size={22} color={c.textSecondary} />
+          )}
         </View>
-
-        <View style={styles.landlordContent}>
-          <ThemedText style={[styles.landlordName, { color: textPrimaryColor }]}>
-            {item.name}
-          </ThemedText>
-          <ThemedText style={[styles.landlordEmail, { color: textSecondaryColor }]}>
-            {item.email}
-          </ThemedText>
-        </View>
-
-        {isLoading ? (
-          <ActivityIndicator size="small" color={primaryColor} />
-        ) : (
-          <MaterialCommunityIcons
-            name="chevron-right"
-            size={24}
-            color={textSecondaryColor}
-          />
-        )}
       </TouchableOpacity>
     );
   };
 
-  const renderEmptyState = () => (
-    <View style={styles.emptyContainer}>
-      <MaterialCommunityIcons
-        name="home-outline"
-        size={64}
-        color={textSecondaryColor}
-      />
-      <ThemedText style={[styles.emptyText, { color: textSecondaryColor }]}>
-        No landlords available
-      </ThemedText>
-      <ThemedText style={[styles.emptySubtext, { color: textSecondaryColor }]}>
-        You don't have any properties assigned yet
-      </ThemedText>
-    </View>
-  );
-
-  if (loading) {
-    return (
-      <ThemedView style={[styles.container, { backgroundColor: bgColor }]}>
-        <View style={styles.loadingContainer}>
-          <ActivityIndicator size="large" color={primaryColor} />
-        </View>
-      </ThemedView>
-    );
-  }
-
   return (
-    <ThemedView
-      style={[
-        styles.container,
-        {
-          backgroundColor: bgColor,
-          paddingTop: insets.top,
-          paddingBottom: insets.bottom,
-          paddingLeft: insets.left,
-          paddingRight: insets.right,
-        },
-      ]}>
-      <View style={styles.header}>
-        <TouchableOpacity onPress={() => router.back()} style={styles.backButton}>
-          <MaterialCommunityIcons name="arrow-left" size={24} color={textPrimaryColor} />
-        </TouchableOpacity>
-        <ThemedText style={[styles.title, { color: textPrimaryColor }]}>Message Your Landlord</ThemedText>
-        <View style={{ width: 24 }} />
-      </View>
+    <ThemedView style={[styles.container, { backgroundColor: c.bg }]}>
+      <ChatHeader title="New Message" onBack={() => router.back()} />
 
-      <FlatList
-        data={landlords}
-        renderItem={renderLandlord}
-        keyExtractor={(item) => item.id}
-        contentContainerStyle={styles.listContent}
-        ListEmptyComponent={renderEmptyState}
-        scrollEnabled={false}
-      />
+      {loading ? (
+        <View style={styles.center}>
+          <ActivityIndicator size="large" color={c.primary} />
+        </View>
+      ) : (
+        <FlatList
+          data={contacts}
+          renderItem={renderContact}
+          keyExtractor={(item) => item.key}
+          contentContainerStyle={
+            contacts.length === 0 ? styles.emptyContent : [styles.listContent, { paddingBottom: insets.bottom + 16 }]
+          }
+          ListEmptyComponent={
+            <EmptyState
+              icon="home-search-outline"
+              title="No one to message yet"
+              message="Once your application is approved or you're assigned to a home, your landlord and property manager will appear here."
+            />
+          }
+        />
+      )}
     </ThemedView>
   );
 }
@@ -356,69 +298,65 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
   },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-    gap: 12,
-  },
-  backButton: {
-    padding: 4,
-  },
-  title: {
+  center: {
     flex: 1,
-    fontSize: 24,
-    fontWeight: '600',
+    justifyContent: 'center',
+    alignItems: 'center',
   },
   listContent: {
     paddingHorizontal: 16,
-    paddingVertical: 12,
+    paddingTop: 16,
   },
-  landlordCard: {
+  emptyContent: {
+    flexGrow: 1,
+  },
+  row: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingVertical: 12,
-    paddingHorizontal: 12,
-    borderRadius: 12,
-    marginBottom: 8,
+    paddingLeft: 14,
     gap: 12,
   },
-  avatar: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
-    justifyContent: 'center',
-    alignItems: 'center',
+  rowFirst: {
+    borderTopLeftRadius: 16,
+    borderTopRightRadius: 16,
   },
-  landlordContent: {
+  rowLast: {
+    borderBottomLeftRadius: 16,
+    borderBottomRightRadius: 16,
+  },
+  rowBody: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingVertical: 12,
+    paddingRight: 14,
+    minHeight: 68,
+  },
+  rowText: {
     flex: 1,
   },
-  landlordName: {
+  nameLine: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  name: {
+    flexShrink: 1,
     fontSize: 16,
     fontWeight: '600',
-    marginBottom: 2,
   },
-  landlordEmail: {
+  chip: {
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 8,
+  },
+  chipText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  secondary: {
     fontSize: 14,
-  },
-  loadingContainer: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  emptyContainer: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: 48,
-  },
-  emptyText: {
-    fontSize: 16,
-    fontWeight: '600',
-    marginTop: 12,
-  },
-  emptySubtext: {
-    fontSize: 14,
-    marginTop: 4,
+    marginTop: 2,
   },
 });

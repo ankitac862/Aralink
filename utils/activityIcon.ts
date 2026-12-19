@@ -33,7 +33,29 @@ const ACTIVITY_ICON_MAP: Record<string, ActivityIconInfo> = {
   chat_message: { icon: 'message-text', bgLight: '#dbeafe', bgDark: '#1e3a5f', colorLight: '#2563eb', colorDark: '#60a5fa' },
   arrival_date_change_request: { icon: 'calendar-clock', bgLight: '#fef3c7', bgDark: '#78350f', colorLight: '#d97706', colorDark: '#f59e0b' },
   invite: { icon: 'email-plus', bgLight: '#dbeafe', bgDark: '#1e3a5f', colorLight: '#2563eb', colorDark: '#60a5fa' },
+  maintenance: { icon: 'toolbox', bgLight: '#fef3c7', bgDark: '#78350f', colorLight: '#d97706', colorDark: '#f59e0b' },
+  announcement: { icon: 'bullhorn-outline', bgLight: '#cffafe', bgDark: '#164e63', colorLight: '#0891b2', colorDark: '#22d3ee' },
+  tenant_document: { icon: 'folder-outline', bgLight: '#e5e7eb', bgDark: '#374151', colorLight: '#374151', colorDark: '#e5e7eb' },
+  manager_assigned: { icon: 'account-tie-outline', bgLight: '#e5e7eb', bgDark: '#374151', colorLight: '#374151', colorDark: '#e5e7eb' },
+  manager_added_property: { icon: 'home-plus-outline', bgLight: '#e5e7eb', bgDark: '#374151', colorLight: '#374151', colorDark: '#e5e7eb' },
+  manager_removed: { icon: 'account-remove-outline', bgLight: '#e5e7eb', bgDark: '#374151', colorLight: '#374151', colorDark: '#e5e7eb' },
 };
+
+// Lease that the landlord changed after signing and that must be signed again.
+const RESIGN_ICON: ActivityIconInfo = {
+  icon: 'draw-pen',
+  bgLight: '#fef3c7',
+  bgDark: '#78350f',
+  colorLight: '#d97706',
+  colorDark: '#f59e0b',
+};
+
+export function getNotificationIconInfo(type: string, data?: Record<string, any>): ActivityIconInfo {
+  if ((type === 'lease' || type === 'lease_received') && data?.lease_updated_resign === true) {
+    return RESIGN_ICON;
+  }
+  return getActivityIconInfo(type);
+}
 
 export function getActivityIconInfo(type: string): ActivityIconInfo {
   return ACTIVITY_ICON_MAP[type] || DEFAULT_ICON;

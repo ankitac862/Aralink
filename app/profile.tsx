@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   StyleSheet,
   ScrollView,
@@ -8,9 +8,11 @@ import {
   Image,
   Alert,
   ActivityIndicator,
+  KeyboardAvoidingView,
+  Platform,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useRouter } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
 
@@ -19,6 +21,103 @@ import { ThemedView } from '@/components/themed-view';
 import { useColorScheme } from '@/hooks/use-color-scheme';
 import { useAuthStore } from '@/store/authStore';
 import { supabase } from '@/lib/supabase';
+import { fetchMyManagedProperties, type ManagedProperty } from '@/lib/propertyManagers';
+
+type RowColors = { border: string; iconBg: string; textColor: string; subText: string };
+
+/**
+ * Property managers: "Properties I manage" — each property with its landlord. Tapping a row
+ * opens the property. Hidden until the property-managers migration has been applied.
+ */
+function ManagedPropertiesSection({ colors, cardBg }: { colors: RowColors; cardBg: string }) {
+  const router = useRouter();
+  const [items, setItems] = useState<ManagedProperty[]>([]);
+  const [loaded, setLoaded] = useState(false);
+  const [notSetUp, setNotSetUp] = useState(false);
+
+  useFocusEffect(
+    React.useCallback(() => {
+      let active = true;
+      fetchMyManagedProperties().then((result) => {
+        if (!active) return;
+        setItems(result.properties);
+        setNotSetUp(result.notSetUp);
+        setLoaded(true);
+      });
+      return () => {
+        active = false;
+      };
+    }, [])
+  );
+
+  if (!loaded || notSetUp) return null;
+
+  return (
+    <>
+      <ThemedText style={[styles.sectionTitle, { color: colors.subText }]}>Properties I manage</ThemedText>
+      <View style={[styles.card, styles.sectionGap, { backgroundColor: cardBg, borderColor: colors.border }]}>
+        {items.length === 0 ? (
+          <View style={styles.row}>
+            <ThemedText style={[styles.fieldLabel, { color: colors.subText }]}>
+              No properties yet. When a landlord assigns you, or you add a property for a landlord, it shows here.
+            </ThemedText>
+          </View>
+        ) : (
+          items.map((item, index) => (
+            <TouchableOpacity
+              key={item.propertyId}
+              style={[styles.row, index > 0 && { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.border }]}
+              onPress={() => router.push(`/property-detail?id=${item.propertyId}` as any)}
+              accessibilityRole="button"
+              accessibilityLabel={`${item.label}, landlord ${item.landlordName || 'unknown'}`}
+            >
+              <View style={[styles.rowIcon, { backgroundColor: colors.iconBg }]}>
+                <MaterialCommunityIcons name="home-outline" size={18} color={colors.textColor} />
+              </View>
+              <View style={styles.rowBody}>
+                <ThemedText style={[styles.fieldValue, { color: colors.textColor }]} numberOfLines={1}>
+                  {item.label}
+                </ThemedText>
+                <ThemedText style={[styles.fieldLabel, { color: colors.subText }]} numberOfLines={1}>
+                  {[`Landlord: ${item.landlordName || item.landlordEmail || 'Unknown'}`, item.area].filter(Boolean).join(' · ')}
+                </ThemedText>
+              </View>
+              <MaterialCommunityIcons name="chevron-right" size={20} color={colors.subText} />
+            </TouchableOpacity>
+          ))
+        )}
+      </View>
+    </>
+  );
+}
+
+/** One labelled row: icon · label/value (or input). Module-level so inputs keep focus while typing. */
+function Row({
+  icon,
+  label,
+  children,
+  first,
+  colors,
+}: {
+  icon: string;
+  label: string;
+  children: React.ReactNode;
+  first?: boolean;
+  colors: RowColors;
+}) {
+  return (
+    <View
+      style={[styles.row, !first && { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.border }]}>
+      <View style={[styles.rowIcon, { backgroundColor: colors.iconBg }]}>
+        <MaterialCommunityIcons name={icon as any} size={18} color={colors.textColor} />
+      </View>
+      <View style={styles.rowBody}>
+        <ThemedText style={[styles.fieldLabel, { color: colors.subText }]}>{label}</ThemedText>
+        {children}
+      </View>
+    </View>
+  );
+}
 
 export default function ProfileScreen() {
   const colorScheme = useColorScheme();
@@ -42,6 +141,7 @@ export default function ProfileScreen() {
   const primary = isDark ? '#FFFFFF' : '#111315';
   const onPrimary = isDark ? '#0B0B0C' : '#FFFFFF';
   const inputBg = isDark ? '#141517' : '#F7F7F8';
+  const iconBg = isDark ? '#26282C' : '#F2F2F4';
 
   // Split stored full name into first/last on mount
   useEffect(() => {
@@ -60,14 +160,6 @@ export default function ProfileScreen() {
       case 'tenant': return 'Tenant';
       case 'manager': return 'Property Manager';
       default: return 'User';
-    }
-  };
-
-  const getRoleBadgeColor = (role: string) => {
-    switch (role) {
-      case 'landlord': return '#7c3aed';
-      case 'manager': return '#0891b2';
-      default: return '#059669';
     }
   };
 
@@ -172,242 +264,264 @@ export default function ProfileScreen() {
 
   if (!user) return null;
 
+  const loginMethod = user.isSocialLogin
+    ? `${user.socialProvider ? user.socialProvider.charAt(0).toUpperCase() + user.socialProvider.slice(1) : 'Social'} Login`
+    : 'Email & Password';
+
+  const rowColors = { border, iconBg, textColor, subText };
+
   return (
     <ThemedView style={[styles.container, { backgroundColor: bgColor }]}>
       {/* Header */}
-      <View style={[styles.header, { paddingTop: insets.top + 8, borderBottomColor: border }]}>
-        <TouchableOpacity onPress={() => router.back()} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+      <View style={[styles.header, { paddingTop: insets.top + 8 }]}>
+        <TouchableOpacity
+          onPress={() => router.back()}
+          style={styles.headerBtn}
+          accessibilityRole="button"
+          accessibilityLabel="Go back">
           <MaterialCommunityIcons name="arrow-left" size={24} color={textColor} />
         </TouchableOpacity>
         <ThemedText style={[styles.headerTitle, { color: textColor }]}>Profile</ThemedText>
         {isEditMode ? (
-          <TouchableOpacity onPress={handleCancel}>
-            <MaterialCommunityIcons name="close" size={24} color={subText} />
+          <TouchableOpacity
+            onPress={handleCancel}
+            style={styles.headerBtn}
+            disabled={isSaving}
+            accessibilityRole="button"
+            accessibilityLabel="Cancel editing">
+            <ThemedText style={[styles.headerAction, { color: subText }]}>Cancel</ThemedText>
           </TouchableOpacity>
         ) : (
-          <TouchableOpacity onPress={() => setIsEditMode(true)}>
-            <MaterialCommunityIcons name="pencil-outline" size={24} color={primary} />
+          <TouchableOpacity
+            onPress={() => setIsEditMode(true)}
+            style={styles.headerBtn}
+            accessibilityRole="button"
+            accessibilityLabel="Edit profile">
+            <ThemedText style={[styles.headerAction, { color: primary }]}>Edit</ThemedText>
           </TouchableOpacity>
         )}
       </View>
 
-      <ScrollView
-        contentContainerStyle={[styles.scroll, { paddingBottom: insets.bottom + 100 }]}
-        showsVerticalScrollIndicator={false}>
-
-        {/* Avatar block */}
-        <View style={styles.avatarBlock}>
-          <View style={styles.avatarWrap}>
-            {user.avatarUrl ? (
-              <Image source={{ uri: user.avatarUrl }} style={styles.avatar} key={user.avatarUrl} />
-            ) : (
-              <View style={[styles.avatar, styles.avatarFallback, { backgroundColor: primary }]}>
-                <ThemedText style={[styles.initials, { color: onPrimary }]}>{getInitials()}</ThemedText>
-              </View>
-            )}
+      <KeyboardAvoidingView
+        style={styles.flex}
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        keyboardVerticalOffset={0}>
+        <ScrollView
+          contentContainerStyle={[styles.scroll, { paddingBottom: insets.bottom + (isEditMode ? 24 : 40) }]}
+          keyboardShouldPersistTaps="handled"
+          showsVerticalScrollIndicator={false}>
+          {/* Avatar block */}
+          <View style={styles.avatarBlock}>
             <TouchableOpacity
-              style={[styles.cameraBtn, { backgroundColor: primary }]}
+              style={styles.avatarWrap}
               onPress={handlePickAvatar}
-              disabled={isUploadingAvatar}>
-              {isUploadingAvatar
-                ? <ActivityIndicator size="small" color={onPrimary} />
-                : <MaterialCommunityIcons name="camera" size={16} color={onPrimary} />}
-            </TouchableOpacity>
-          </View>
-          <ThemedText style={[styles.displayName, { color: textColor }]}>
-            {user.name || 'Your Name'}
-          </ThemedText>
-          <View style={[styles.roleBadge, { backgroundColor: getRoleBadgeColor(user.role) + '20' }]}>
-            <ThemedText style={[styles.roleText, { color: getRoleBadgeColor(user.role) }]}>
-              {getRoleLabel(user.role)}
-            </ThemedText>
-          </View>
-        </View>
-
-        {/* Personal Details Card */}
-        <View style={[styles.card, { backgroundColor: cardBg, borderColor: border }]}>
-          <View style={[styles.cardHeader, { borderBottomColor: border }]}>
-            <MaterialCommunityIcons name="account-outline" size={18} color={primary} />
-            <ThemedText style={[styles.cardTitle, { color: textColor }]}>Personal Details</ThemedText>
-          </View>
-
-          {/* First Name */}
-          <View style={styles.field}>
-            <ThemedText style={[styles.fieldLabel, { color: subText }]}>First Name</ThemedText>
-            {isEditMode ? (
-              <TextInput
-                style={[styles.input, { backgroundColor: inputBg, borderColor: border, color: textColor }]}
-                value={firstName}
-                onChangeText={(t) => setFirstName(stripDigits(t))}
-                placeholder="Enter first name"
-                placeholderTextColor={subText}
-                autoCapitalize="words"
-              />
-            ) : (
-              <ThemedText style={[styles.fieldValue, { color: textColor }]}>
-                {firstName || 'Not set'}
-              </ThemedText>
-            )}
-          </View>
-
-          <View style={[styles.divider, { backgroundColor: border }]} />
-
-          {/* Last Name */}
-          <View style={styles.field}>
-            <ThemedText style={[styles.fieldLabel, { color: subText }]}>Last Name</ThemedText>
-            {isEditMode ? (
-              <TextInput
-                style={[styles.input, { backgroundColor: inputBg, borderColor: border, color: textColor }]}
-                value={lastName}
-                onChangeText={(t) => setLastName(stripDigits(t))}
-                placeholder="Enter last name"
-                placeholderTextColor={subText}
-                autoCapitalize="words"
-              />
-            ) : (
-              <ThemedText style={[styles.fieldValue, { color: textColor }]}>
-                {lastName || 'Not set'}
-              </ThemedText>
-            )}
-          </View>
-
-          <View style={[styles.divider, { backgroundColor: border }]} />
-
-          {/* Email — always locked */}
-          <View style={styles.field}>
-            <ThemedText style={[styles.fieldLabel, { color: subText }]}>Email Address</ThemedText>
-            <View style={styles.lockedRow}>
-              <ThemedText style={[styles.fieldValue, { color: textColor, flex: 1 }]}>{user.email}</ThemedText>
-              <View style={[styles.lockBadge, { backgroundColor: isDark ? '#26282C' : '#E8E8EA' }]}>
-                <MaterialCommunityIcons name="lock-outline" size={13} color={subText} />
-                <ThemedText style={[styles.lockText, { color: subText }]}>Cannot change</ThemedText>
+              disabled={isUploadingAvatar}
+              activeOpacity={0.8}
+              accessibilityRole="button"
+              accessibilityLabel="Change profile photo">
+              {user.avatarUrl ? (
+                <Image source={{ uri: user.avatarUrl }} style={styles.avatar} key={user.avatarUrl} />
+              ) : (
+                <View style={[styles.avatar, styles.avatarFallback, { backgroundColor: primary }]}>
+                  <ThemedText style={[styles.initials, { color: onPrimary }]}>{getInitials()}</ThemedText>
+                </View>
+              )}
+              <View style={[styles.cameraBtn, { backgroundColor: primary, borderColor: bgColor }]}>
+                {isUploadingAvatar ? (
+                  <ActivityIndicator size="small" color={onPrimary} />
+                ) : (
+                  <MaterialCommunityIcons name="camera-outline" size={16} color={onPrimary} />
+                )}
               </View>
+            </TouchableOpacity>
+            <ThemedText style={[styles.displayName, { color: textColor }]} numberOfLines={1}>
+              {user.name || 'Your Name'}
+            </ThemedText>
+            <View style={[styles.roleBadge, { backgroundColor: iconBg }]}>
+              <ThemedText style={[styles.roleText, { color: textColor }]}>{getRoleLabel(user.role)}</ThemedText>
             </View>
           </View>
 
-          <View style={[styles.divider, { backgroundColor: border }]} />
+          {/* Personal details */}
+          <ThemedText style={[styles.sectionTitle, { color: subText }]}>Personal details</ThemedText>
+          <View style={[styles.card, { backgroundColor: cardBg, borderColor: border }]}>
+            <Row colors={rowColors} icon="account-outline" label="First name" first>
+              {isEditMode ? (
+                <TextInput
+                  style={[styles.input, { backgroundColor: inputBg, borderColor: border, color: textColor }]}
+                  value={firstName}
+                  onChangeText={(t) => setFirstName(stripDigits(t))}
+                  placeholder="Enter first name"
+                  placeholderTextColor={subText}
+                  autoCapitalize="words"
+                  textContentType="givenName"
+                  returnKeyType="next"
+                />
+              ) : (
+                <ThemedText style={[styles.fieldValue, { color: firstName ? textColor : subText }]}>
+                  {firstName || 'Not set'}
+                </ThemedText>
+              )}
+            </Row>
 
-          {/* Phone */}
-          <View style={styles.field}>
-            <ThemedText style={[styles.fieldLabel, { color: subText }]}>Phone Number</ThemedText>
-            {isEditMode ? (
-              <TextInput
-                style={[styles.input, { backgroundColor: inputBg, borderColor: border, color: textColor }]}
-                value={phone}
-                onChangeText={handlePhoneChange}
-                placeholder="e.g. 4165551234 or +14165551234"
-                placeholderTextColor={subText}
-                keyboardType="phone-pad"
-              />
-            ) : (
-              <ThemedText style={[styles.fieldValue, { color: textColor }]}>
-                {user.phone || 'Not set'}
-              </ThemedText>
-            )}
-          </View>
-        </View>
+            <Row colors={rowColors} icon="account-outline" label="Last name">
+              {isEditMode ? (
+                <TextInput
+                  style={[styles.input, { backgroundColor: inputBg, borderColor: border, color: textColor }]}
+                  value={lastName}
+                  onChangeText={(t) => setLastName(stripDigits(t))}
+                  placeholder="Enter last name"
+                  placeholderTextColor={subText}
+                  autoCapitalize="words"
+                  textContentType="familyName"
+                  returnKeyType="next"
+                />
+              ) : (
+                <ThemedText style={[styles.fieldValue, { color: lastName ? textColor : subText }]}>
+                  {lastName || 'Not set'}
+                </ThemedText>
+              )}
+            </Row>
 
-        {/* Account info card */}
-        <View style={[styles.card, { backgroundColor: cardBg, borderColor: border }]}>
-          <View style={[styles.cardHeader, { borderBottomColor: border }]}>
-            <MaterialCommunityIcons name="shield-account-outline" size={18} color={primary} />
-            <ThemedText style={[styles.cardTitle, { color: textColor }]}>Account</ThemedText>
-          </View>
-          <View style={styles.field}>
-            <ThemedText style={[styles.fieldLabel, { color: subText }]}>Account Type</ThemedText>
-            <ThemedText style={[styles.fieldValue, { color: textColor }]}>{getRoleLabel(user.role)}</ThemedText>
-          </View>
-          <View style={[styles.divider, { backgroundColor: border }]} />
-          <View style={styles.field}>
-            <ThemedText style={[styles.fieldLabel, { color: subText }]}>Login Method</ThemedText>
-            <ThemedText style={[styles.fieldValue, { color: textColor }]}>
-              {user.isSocialLogin
-                ? `${user.socialProvider ? user.socialProvider.charAt(0).toUpperCase() + user.socialProvider.slice(1) : 'Social'} Login`
-                : 'Email & Password'}
-            </ThemedText>
-          </View>
-        </View>
+            <Row colors={rowColors} icon="phone-outline" label="Phone number">
+              {isEditMode ? (
+                <TextInput
+                  style={[styles.input, { backgroundColor: inputBg, borderColor: border, color: textColor }]}
+                  value={phone}
+                  onChangeText={handlePhoneChange}
+                  placeholder="e.g. 4165551234 or +14165551234"
+                  placeholderTextColor={subText}
+                  keyboardType="phone-pad"
+                  textContentType="telephoneNumber"
+                />
+              ) : (
+                <ThemedText style={[styles.fieldValue, { color: user.phone ? textColor : subText }]}>
+                  {user.phone || 'Not set'}
+                </ThemedText>
+              )}
+            </Row>
 
-        {isEditMode && (
-          <ThemedText style={[styles.emailNote, { color: subText }]}>
-            * Email address cannot be changed. Contact support at support@aaralink.com or +1 (800) 000-0000.
+            {/* Email — always locked */}
+            <Row colors={rowColors} icon="email-outline" label="Email address">
+              <View style={styles.lockedRow}>
+                <ThemedText style={[styles.fieldValue, styles.flex, { color: textColor }]} numberOfLines={1}>
+                  {user.email}
+                </ThemedText>
+                <MaterialCommunityIcons name="lock-outline" size={16} color={subText} accessibilityLabel="Cannot change" />
+              </View>
+            </Row>
+          </View>
+          <ThemedText style={[styles.footnote, { color: subText }]}>
+            {isEditMode
+              ? 'Email address cannot be changed. Contact support at support@aaralink.com or +1 (800) 000-0000.'
+              : 'Your email address is used to sign in and cannot be changed.'}
           </ThemedText>
-        )}
-      </ScrollView>
 
-      {/* Save / Cancel footer */}
-      {isEditMode && (
-        <View style={[styles.footer, { borderTopColor: border, paddingBottom: insets.bottom + 12 }]}>
-          <TouchableOpacity
-            style={[styles.cancelBtn, { borderColor: border }]}
-            onPress={handleCancel}
-            disabled={isSaving}>
-            <ThemedText style={[styles.cancelBtnText, { color: textColor }]}>Cancel</ThemedText>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={[styles.saveBtn, { backgroundColor: primary, opacity: isSaving ? 0.7 : 1 }]}
-            onPress={handleSave}
-            disabled={isSaving}>
-            {isSaving
-              ? <ActivityIndicator color={onPrimary} size="small" />
-              : <ThemedText style={[styles.saveBtnText, { color: onPrimary }]}>Save Changes</ThemedText>}
-          </TouchableOpacity>
-        </View>
-      )}
+          {/* Property managers: their properties and landlords */}
+          {user.role === 'manager' && <ManagedPropertiesSection colors={rowColors} cardBg={cardBg} />}
+
+          {/* Account */}
+          <ThemedText style={[styles.sectionTitle, { color: subText }]}>Account</ThemedText>
+          <View style={[styles.card, { backgroundColor: cardBg, borderColor: border }]}>
+            <Row colors={rowColors} icon="shield-account-outline" label="Account type" first>
+              <ThemedText style={[styles.fieldValue, { color: textColor }]}>{getRoleLabel(user.role)}</ThemedText>
+            </Row>
+            <Row colors={rowColors} icon="login-variant" label="Login method">
+              <ThemedText style={[styles.fieldValue, { color: textColor }]}>{loginMethod}</ThemedText>
+            </Row>
+          </View>
+        </ScrollView>
+
+        {/* Save / Cancel footer */}
+        {isEditMode && (
+          <View
+            style={[
+              styles.footer,
+              { borderTopColor: border, backgroundColor: bgColor, paddingBottom: insets.bottom + 12 },
+            ]}>
+            <TouchableOpacity
+              style={[styles.cancelBtn, { borderColor: border, backgroundColor: cardBg }]}
+              onPress={handleCancel}
+              disabled={isSaving}
+              accessibilityRole="button">
+              <ThemedText style={[styles.cancelBtnText, { color: textColor }]}>Cancel</ThemedText>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.saveBtn, { backgroundColor: primary, opacity: isSaving ? 0.7 : 1 }]}
+              onPress={handleSave}
+              disabled={isSaving}
+              accessibilityRole="button">
+              {isSaving ? (
+                <ActivityIndicator color={onPrimary} size="small" />
+              ) : (
+                <ThemedText style={[styles.saveBtnText, { color: onPrimary }]}>Save Changes</ThemedText>
+              )}
+            </TouchableOpacity>
+          </View>
+        )}
+      </KeyboardAvoidingView>
     </ThemedView>
   );
 }
 
 const styles = StyleSheet.create({
   container: { flex: 1 },
+  flex: { flex: 1 },
   header: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 16,
-    paddingBottom: 12,
-    borderBottomWidth: 1,
+    paddingHorizontal: 8,
+    paddingBottom: 4,
   },
-  headerTitle: { fontSize: 18, fontWeight: '700' },
-  scroll: { padding: 16, gap: 16 },
+  headerBtn: { minWidth: 64, height: 44, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 8 },
+  headerTitle: { fontSize: 17, fontWeight: '700', flex: 1, textAlign: 'center' },
+  headerAction: { fontSize: 16, fontWeight: '600' },
+  scroll: { paddingHorizontal: 16, paddingTop: 4 },
 
-  avatarBlock: { alignItems: 'center', paddingVertical: 12, gap: 8 },
-  avatarWrap: { position: 'relative', marginBottom: 4 },
+  avatarBlock: { alignItems: 'center', paddingTop: 8, paddingBottom: 24, gap: 8 },
+  avatarWrap: { position: 'relative', marginBottom: 6 },
   avatar: { width: 104, height: 104, borderRadius: 52 },
   avatarFallback: { justifyContent: 'center', alignItems: 'center' },
-  initials: { fontSize: 40, fontWeight: '700', color: '#fff' },
+  initials: { fontSize: 38, fontWeight: '700', lineHeight: 46 },
   cameraBtn: {
-    position: 'absolute', bottom: 2, right: 2,
-    width: 32, height: 32, borderRadius: 16,
-    alignItems: 'center', justifyContent: 'center',
-    borderWidth: 2, borderColor: '#fff',
+    position: 'absolute',
+    bottom: 0,
+    right: 0,
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 3,
   },
-  displayName: { fontSize: 20, fontWeight: '700', marginTop: 4 },
-  roleBadge: { paddingHorizontal: 12, paddingVertical: 4, borderRadius: 20 },
+  displayName: { fontSize: 22, fontWeight: '700', lineHeight: 28, maxWidth: '90%' },
+  roleBadge: { paddingHorizontal: 12, paddingVertical: 4, borderRadius: 999 },
   roleText: { fontSize: 13, fontWeight: '600' },
 
-  // Portfolio stats
-
-  card: { borderRadius: 14, borderWidth: 1, overflow: 'hidden' },
-  cardHeader: {
-    flexDirection: 'row', alignItems: 'center', gap: 8,
-    paddingHorizontal: 16, paddingVertical: 12, borderBottomWidth: 1,
+  sectionTitle: {
+    fontSize: 13,
+    fontWeight: '600',
+    textTransform: 'uppercase',
+    letterSpacing: 0.5,
+    paddingHorizontal: 4,
+    marginBottom: 8,
   },
-  cardTitle: { fontSize: 14, fontWeight: '700' },
+  card: { borderRadius: 16, borderWidth: StyleSheet.hairlineWidth, overflow: 'hidden' },
+  sectionGap: { marginBottom: 28 },
+  row: { flexDirection: 'row', alignItems: 'center', gap: 14, paddingHorizontal: 14, paddingVertical: 12, minHeight: 64 },
+  rowIcon: { width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center' },
+  rowBody: { flex: 1 },
 
-  field: { paddingHorizontal: 16, paddingVertical: 12 },
-  fieldLabel: { fontSize: 12, fontWeight: '500', marginBottom: 4, textTransform: 'uppercase', letterSpacing: 0.4 },
-  fieldValue: { fontSize: 15, fontWeight: '400' },
-  divider: { height: 1, marginHorizontal: 16 },
-  input: { borderWidth: 1, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 10, fontSize: 15, marginTop: 2 },
-  lockedRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 2 },
-  lockBadge: { flexDirection: 'row', alignItems: 'center', gap: 3, paddingHorizontal: 8, paddingVertical: 3, borderRadius: 6 },
-  lockText: { fontSize: 11, fontWeight: '500' },
-  emailNote: { fontSize: 12, textAlign: 'center', marginTop: 4 },
+  fieldLabel: { fontSize: 12, fontWeight: '500', marginBottom: 2, lineHeight: 16 },
+  fieldValue: { fontSize: 16, fontWeight: '500', lineHeight: 22 },
+  input: { borderWidth: 1, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 10, fontSize: 16, marginTop: 4 },
+  lockedRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  footnote: { fontSize: 12, lineHeight: 17, paddingHorizontal: 4, marginTop: 8, marginBottom: 28 },
 
-  footer: { flexDirection: 'row', gap: 12, paddingHorizontal: 16, paddingTop: 14, borderTopWidth: 1 },
-  cancelBtn: { flex: 1, height: 48, borderRadius: 12, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
-  cancelBtnText: { fontSize: 15, fontWeight: '600' },
-  saveBtn: { flex: 2, height: 48, borderRadius: 12, alignItems: 'center', justifyContent: 'center' },
-  saveBtnText: { color: '#fff', fontSize: 15, fontWeight: '700' },
+  footer: { flexDirection: 'row', gap: 12, paddingHorizontal: 16, paddingTop: 12, borderTopWidth: StyleSheet.hairlineWidth },
+  cancelBtn: { flex: 1, height: 50, borderRadius: 12, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
+  cancelBtnText: { fontSize: 16, fontWeight: '600' },
+  saveBtn: { flex: 2, height: 50, borderRadius: 12, alignItems: 'center', justifyContent: 'center' },
+  saveBtnText: { fontSize: 16, fontWeight: '700' },
 });

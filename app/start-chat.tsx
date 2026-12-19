@@ -1,9 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   StyleSheet,
   View,
   TouchableOpacity,
-  FlatList,
+  SectionList,
   ActivityIndicator,
   TextInput,
   Alert,
@@ -14,12 +14,13 @@ import { MaterialCommunityIcons } from '@expo/vector-icons';
 
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
-import { useColorScheme } from '@/hooks/use-color-scheme';
+import { ChatAvatar, ChatHeader, EmptyState, useChatColors } from '@/components/messaging/chat-ui';
 import { useTenantStore } from '@/store/tenantStore';
 import { usePropertyStore } from '@/store/propertyStore';
 import messageService from '@/services/messageService';
 import { useAuthStore } from '@/store/authStore';
-import { supabase } from '@/lib/supabase';
+import { supabase, fetchManagedPropertyIds } from '@/lib/supabase';
+import { resolveTenantLogin, findProfileIdByEmail } from '@/lib/tenantLogin';
 
 interface TenantListItem {
   id: string;
@@ -32,16 +33,37 @@ interface TenantListItem {
   phone?: string;
   source: 'tenant' | 'applicant';
   applicationId?: string;
+  applicationStatus?: string;
 }
 
-export default function StartChatScreen() {
-  const colorScheme = useColorScheme();
-  const insets = useSafeAreaInsets();
-  const router = useRouter();
+// Applicants the landlord can message: anyone with a live (not rejected/withdrawn) application.
+const MESSAGEABLE_APPLICATION_STATUSES = [
+  'submitted',
+  'under_review',
+  'approved',
+  'lease_ready',
+  'lease_sent',
+  'lease_signed',
+  'move_in_approved',
+];
 
-  const [people, setPeople] = useState<TenantListItem[]>([]);
-  const [filteredPeople, setFilteredPeople] = useState<TenantListItem[]>([]);
-  const [loading, setLoading] = useState(true);
+const STATUS_LABELS: Record<string, string> = {
+  submitted: 'Applied',
+  under_review: 'In review',
+  approved: 'Approved',
+  lease_ready: 'Lease ready',
+  lease_sent: 'Lease sent',
+  lease_signed: 'Lease signed',
+  move_in_approved: 'Moving in',
+};
+
+export default function StartChatScreen() {
+  const router = useRouter();
+  const insets = useSafeAreaInsets();
+  const c = useChatColors();
+
+  const [applicants, setApplicants] = useState<TenantListItem[]>([]);
+  const [applicantsLoaded, setApplicantsLoaded] = useState(false);
   const [searchText, setSearchText] = useState('');
   const [messagingId, setMessagingId] = useState<string | null>(null);
 
@@ -49,342 +71,270 @@ export default function StartChatScreen() {
   const { getPropertyById, loadFromSupabase: loadPropertiesFromSupabase } = usePropertyStore();
   const { user } = useAuthStore();
 
-  const isDark = colorScheme === 'dark';
-  const bgColor = isDark ? '#0B0B0C' : '#F2F2F4';
-  const cardBgColor = isDark ? '#1A1B1E' : '#FFFFFF';
-  const textPrimaryColor = isDark ? '#FFFFFF' : '#111315';
-  const textSecondaryColor = isDark ? '#9BA1A6' : '#6E7377';
-  const borderColor = isDark ? '#26282C' : '#E5E5E7';
-  const inputBgColor = isDark ? '#0B0B0C' : '#F2F2F4';
-  const primaryColor = isDark ? '#FFFFFF' : '#111315';
-  const onPrimaryColor = isDark ? '#0B0B0C' : '#FFFFFF';
   useEffect(() => {
-    // Load store data when screen opens
-    if (user?.id) {
-      Promise.all([
-        loadPropertiesFromSupabase(user.id),
-        loadTenantsFromSupabase(user.id),
-      ]).catch(err => console.error('Error loading store data:', err));
-    }
+    if (!user?.id) return;
+    Promise.all([loadPropertiesFromSupabase(user.id), loadTenantsFromSupabase(user.id)]).catch((err) =>
+      console.error('Error loading store data:', err)
+    );
+    loadApplicants(user.id);
   }, [user?.id]);
 
-  useEffect(() => {
-    loadTenants();
-  }, []);
-
-  useEffect(() => {
-    // Reload tenants when store data changes (properties or tenants loaded)
-    loadTenants();
-  }, [allTenants, getPropertyById]);
-
-  useEffect(() => {
-    if (searchText.trim() === '') {
-      setFilteredPeople(people);
-    } else {
-      const filtered = people.filter((tenant) => {
-        const fullName = `${tenant.firstName} ${tenant.lastName}`.toLowerCase();
-        const search = searchText.toLowerCase();
-        return (
-          fullName.includes(search) ||
-          tenant.email.toLowerCase().includes(search) ||
-          tenant.propertyName?.toLowerCase().includes(search)
-        );
-      });
-      setFilteredPeople(filtered);
-    }
-  }, [searchText, people]);
-
-  const loadTenants = async () => {
+  const loadApplicants = async (landlordId: string) => {
     try {
-      setLoading(true);
+      // Property managers also see applicants on the properties they manage (none for landlords).
+      const managedIds = await fetchManagedPropertyIds(landlordId);
+      const propertyQuery = supabase.from('properties').select('id, name, address1');
+      const { data: propertyRows } = await (managedIds.length > 0
+        ? propertyQuery.or(`user_id.eq.${landlordId},id.in.(${managedIds.join(',')})`)
+        : propertyQuery.eq('user_id', landlordId));
 
-      const tenantList: TenantListItem[] = allTenants.map((tenant) => {
+      const propertyIds = (propertyRows || []).map((p: any) => p.id);
+      if (propertyIds.length === 0) {
+        setApplicants([]);
+        return;
+      }
+      const propertyLabel = (id: string) => {
+        const p = (propertyRows || []).find((row: any) => row.id === id);
+        return p?.name || p?.address1 || 'Property';
+      };
+
+      const { data, error } = await supabase
+        .from('applications')
+        .select('id, user_id, property_id, applicant_name, applicant_email, status')
+        .in('status', MESSAGEABLE_APPLICATION_STATUSES)
+        .in('property_id', propertyIds)
+        .order('created_at', { ascending: false });
+
+      if (error) {
+        console.error('Error loading applicants:', error);
+        return;
+      }
+
+      setApplicants(
+        (data || [])
+          .filter((app: any) => !!app.applicant_email || !!app.user_id)
+          .map((app: any) => {
+            const names = (app.applicant_name || '').trim().split(/\s+/).filter(Boolean);
+            return {
+              id: `app-${app.id}`,
+              userId: app.user_id || undefined,
+              firstName: names[0] || app.applicant_email || 'Applicant',
+              lastName: names.slice(1).join(' '),
+              email: app.applicant_email || '',
+              propertyId: app.property_id,
+              propertyName: propertyLabel(app.property_id),
+              source: 'applicant' as const,
+              applicationId: app.id,
+              applicationStatus: app.status,
+            };
+          })
+      );
+    } catch (error) {
+      console.error('Error loading applicants:', error);
+    } finally {
+      setApplicantsLoaded(true);
+    }
+  };
+
+  const tenants = useMemo<TenantListItem[]>(
+    () =>
+      allTenants.map((tenant) => {
         const property = getPropertyById(tenant.propertyId);
         return {
           id: tenant.id,
-          userId: (tenant as any).userId, // Get user_id if tenant has signed up
+          userId: (tenant as any).userId,
           firstName: tenant.firstName,
           lastName: tenant.lastName,
           email: tenant.email,
           phone: tenant.phone,
           propertyId: tenant.propertyId,
-          propertyName: property?.name || property?.address1 || 'Unknown Property',
-          source: 'tenant',
+          propertyName: property?.name || property?.address1 || 'Property',
+          source: 'tenant' as const,
         };
-      });
+      }),
+    [allTenants, getPropertyById]
+  );
 
-      let applicantList: TenantListItem[] = [];
-      if (user?.id) {
-        const { data: propertyRows } = await supabase
-          .from('properties')
-          .select('id')
-          .eq('user_id', user.id);
+  const sections = useMemo(() => {
+    const search = searchText.trim().toLowerCase();
+    const matches = (p: TenantListItem) =>
+      !search ||
+      `${p.firstName} ${p.lastName}`.toLowerCase().includes(search) ||
+      p.email.toLowerCase().includes(search) ||
+      (p.propertyName || '').toLowerCase().includes(search);
 
-        const propertyIds = (propertyRows || []).map((p: any) => p.id);
+    // Someone who is already a tenant of a property shouldn't also be listed as its applicant.
+    const tenantKeys = new Set(tenants.map((t) => `${t.email.toLowerCase()}|${t.propertyId}`));
+    const seenApplicants = new Set<string>();
+    const uniqueApplicants = applicants.filter((a) => {
+      const key = `${(a.userId || a.email).toLowerCase()}|${a.propertyId}`;
+      if (tenantKeys.has(`${a.email.toLowerCase()}|${a.propertyId}`) || seenApplicants.has(key)) return false;
+      seenApplicants.add(key);
+      return true;
+    });
 
-        const { data: applicants } = await supabase
-          .from('applications')
-          .select('id, user_id, property_id, property_address, applicant_name, applicant_email, status')
-          .in('status', ['submitted', 'under_review', 'approved', 'lease_ready'])
-          .in('property_id', propertyIds.length > 0 ? propertyIds : ['00000000-0000-0000-0000-000000000000'])
-          .order('created_at', { ascending: false });
+    return [
+      { title: 'Tenants', data: tenants.filter(matches) },
+      { title: 'Applicants', data: uniqueApplicants.filter(matches) },
+    ].filter((section) => section.data.length > 0);
+  }, [tenants, applicants, searchText]);
 
-        applicantList = (applicants || [])
-          .filter((app: any) => !!app.applicant_email)
-          .map((app: any) => {
-            const property = app.property_id ? getPropertyById(app.property_id) : null;
-            const names = (app.applicant_name || '').trim().split(/\s+/);
-            const firstName = names[0] || app.applicant_email;
-            const lastName = names.slice(1).join(' ') || '';
-            return {
-              id: `app-${app.id}`,
-              userId: app.user_id || undefined,
-              firstName,
-              lastName,
-              email: app.applicant_email,
-              propertyId: app.property_id,
-              propertyName: property?.name || app.property_address || property?.address1 || 'Unknown Property',
-              source: 'applicant',
-              applicationId: app.id,
-            };
-          });
-      }
-
-      const merged = [...tenantList, ...applicantList];
-      setPeople(merged);
-      setFilteredPeople(merged);
-    } catch (error) {
-      console.error('Error loading tenants:', error);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleStartChat = async (tenant: TenantListItem) => {
-    if (!user) {
-      return;
-    }
+  const handleStartChat = async (person: TenantListItem) => {
+    if (!user) return;
 
     try {
-      console.log('💬 handleStartChat - Starting conversation with person:', {
-        tenantRecordId: tenant.id,
-        tenantUserId: tenant.userId,
-        tenantName: `${tenant.firstName} ${tenant.lastName}`,
-        source: tenant.source,
-        applicationId: tenant.applicationId,
-        propertyId: tenant.propertyId,
-        landlordId: user.id,
-      });
+      setMessagingId(person.id);
 
-      setMessagingId(tenant.id);
+      let tenantUserId = person.userId;
+      let propertyId = person.propertyId;
+      if (person.source === 'tenant') {
+        // Same lookup as Tenant Detail: the tenant row's login, or their email's profile.
+        const resolved = await resolveTenantLogin(person.id, user.id);
+        tenantUserId = resolved.userId ?? undefined;
+        propertyId = resolved.propertyId || person.propertyId;
+      } else if (!tenantUserId && person.email) {
+        tenantUserId = (await findProfileIdByEmail(person.email)) ?? undefined;
+      }
 
-      // Get tenant's user_id - either from tenant record or lookup by email
-      let tenantUserId = tenant.userId;
-      
       if (!tenantUserId) {
-        // Look up tenant by email in profiles table
-        const { supabase } = await import('@/lib/supabase');
-        const { data: profile } = await supabase
-          .from('profiles')
-          .select('id')
-          .eq('email', tenant.email)
-          .maybeSingle();
-        
-        if (profile) {
-          tenantUserId = profile.id;
-          console.log('✅ Found user_id from email:', tenantUserId);
-        } else {
-          Alert.alert(
-            'Account Not Activated',
-            tenant.source === 'applicant'
-              ? 'Applicant has not activated their account yet. Send invitation first from the lease flow.'
-              : 'Tenant has not signed up yet. They need to create an account first.'
-          );
-          setMessagingId(null);
-          return;
-        }
+        Alert.alert(
+          'Account not activated',
+          person.source === 'applicant'
+            ? "This applicant hasn't activated their account yet. Send them an invitation first."
+            : "This tenant hasn't signed up yet. They need to create an account before you can message them."
+        );
+        return;
       }
 
       const conversation = await messageService.getOrCreateConversation(
-        tenant.propertyId,
-        tenantUserId, // Pass tenant's auth user ID
+        propertyId,
+        tenantUserId,
         user.id,
-        `${tenant.firstName} ${tenant.lastName}`,
-        user.name || 'You'
+        `${person.firstName} ${person.lastName}`.trim(),
+        user.name || 'Landlord'
       );
 
-      console.log('💬 Got conversation:', {
-        conversationId: conversation.id,
-      });
-
-      setMessagingId(null);
       router.push(`/chat/${conversation.id}`);
     } catch (error) {
-      setMessagingId(null);
       console.error('Error starting chat:', error);
-      Alert.alert('Error', 'Could not start conversation. Please try again.');
+      Alert.alert('Could not start conversation', 'Please try again.');
+    } finally {
+      setMessagingId(null);
     }
   };
 
-  const renderTenant = ({ item }: { item: TenantListItem }) => {
+  const renderPerson = ({ item, index, section }: { item: TenantListItem; index: number; section: { data: TenantListItem[] } }) => {
     const isLoading = messagingId === item.id;
+    const fullName = `${item.firstName} ${item.lastName}`.trim();
+    const isFirst = index === 0;
+    const isLast = index === section.data.length - 1;
 
     return (
       <TouchableOpacity
         onPress={() => handleStartChat(item)}
-        disabled={isLoading}
+        disabled={!!messagingId}
+        activeOpacity={0.6}
+        accessibilityRole="button"
+        accessibilityLabel={`Message ${fullName}, ${item.source}, ${item.propertyName || ''}`}
         style={[
-          styles.tenantCard,
-          { backgroundColor: cardBgColor, opacity: isLoading ? 0.6 : 1 },
+          styles.row,
+          { backgroundColor: c.card, opacity: messagingId && !isLoading ? 0.5 : 1 },
+          isFirst && styles.rowFirst,
+          isLast && styles.rowLast,
         ]}>
-        <View style={[styles.avatar, { backgroundColor: primaryColor + '20' }]}>
-          <MaterialCommunityIcons name="account" size={32} color={primaryColor} />
+        <ChatAvatar name={fullName} size={44} />
+        <View
+          style={[
+            styles.rowBody,
+            !isLast && { borderBottomColor: c.border, borderBottomWidth: StyleSheet.hairlineWidth },
+          ]}>
+          <View style={styles.rowText}>
+            <View style={styles.nameLine}>
+              <ThemedText numberOfLines={1} style={[styles.name, { color: c.textPrimary }]}>
+                {fullName}
+              </ThemedText>
+              {item.source === 'applicant' && (
+                <View style={[styles.chip, { backgroundColor: c.applicantBg }]}>
+                  <ThemedText style={[styles.chipText, { color: c.applicant }]}>
+                    {STATUS_LABELS[item.applicationStatus || ''] || 'Applicant'}
+                  </ThemedText>
+                </View>
+              )}
+            </View>
+            <ThemedText numberOfLines={1} style={[styles.secondary, { color: c.textSecondary }]}>
+              {item.propertyName}
+            </ThemedText>
+            {!!item.email && (
+              <ThemedText numberOfLines={1} style={[styles.tertiary, { color: c.textSecondary }]}>
+                {item.email}
+              </ThemedText>
+            )}
+          </View>
+          {isLoading ? (
+            <ActivityIndicator size="small" color={c.primary} />
+          ) : (
+            <MaterialCommunityIcons name="message-text-outline" size={22} color={c.textSecondary} />
+          )}
         </View>
-
-        <View style={styles.tenantContent}>
-          <ThemedText style={[styles.tenantName, { color: textPrimaryColor }]}>
-            {item.firstName} {item.lastName}
-          </ThemedText>
-          <ThemedText style={[styles.tenantProperty, { color: item.source === 'applicant' ? '#f59e0b' : textSecondaryColor }]}> 
-            {item.source === 'applicant' ? 'Applicant' : 'Tenant'}
-          </ThemedText>
-          <ThemedText style={[styles.tenantEmail, { color: textSecondaryColor }]}>
-            {item.email}
-          </ThemedText>
-          <ThemedText style={[styles.tenantProperty, { color: textSecondaryColor }]}>
-            {item.propertyName}
-          </ThemedText>
-        </View>
-
-        {isLoading ? (
-          <ActivityIndicator size="small" color={primaryColor} />
-        ) : (
-          <MaterialCommunityIcons
-            name="chevron-right"
-            size={24}
-            color={textSecondaryColor}
-          />
-        )}
       </TouchableOpacity>
     );
   };
 
-  const renderEmptyState = () => (
-    <View style={styles.emptyContainer}>
-      <MaterialCommunityIcons
-        name="account-multiple-outline"
-        size={64}
-        color={textSecondaryColor}
-      />
-      <ThemedText style={[styles.emptyText, { color: textSecondaryColor }]}>
-        {searchText ? 'No people found' : 'No tenants or applicants available'}
-      </ThemedText>
-      {!searchText && (
-        <ThemedText style={[styles.emptySubtext, { color: textSecondaryColor }]}>
-          Add or approve applicants to start messaging
-        </ThemedText>
-      )}
-    </View>
-  );
-
-  if (loading) {
-    return (
-      <ThemedView style={[styles.container, { backgroundColor: bgColor }]}>
-        <View
-          style={[
-            styles.header,
-            {
-              paddingTop: insets.top + 12,
-              borderBottomColor: borderColor,
-            },
-          ]}>
-          <TouchableOpacity onPress={() => router.back()}>
-            <MaterialCommunityIcons
-              name="arrow-left"
-              size={24}
-              color={textPrimaryColor}
-            />
-          </TouchableOpacity>
-          <ThemedText style={[styles.headerTitle, { color: textPrimaryColor }]}>
-            Start Chat
-          </ThemedText>
-          <View style={{ width: 24 }} />
-        </View>
-        <View style={styles.centerContainer}>
-          <ActivityIndicator size="large" color={primaryColor} />
-        </View>
-      </ThemedView>
-    );
-  }
+  const loading = !applicantsLoaded && tenants.length === 0;
 
   return (
-    <ThemedView style={[styles.container, { backgroundColor: bgColor }]}>
-      {/* Header */}
-      <View
-        style={[
-          styles.header,
-          {
-            paddingTop: insets.top + 12,
-            borderBottomColor: borderColor,
-            borderBottomWidth: 1,
-          },
-        ]}>
-        <TouchableOpacity onPress={() => router.back()}>
-          <MaterialCommunityIcons
-            name="arrow-left"
-            size={24}
-            color={textPrimaryColor}
+    <ThemedView style={[styles.container, { backgroundColor: c.bg }]}>
+      <ChatHeader title="New Message" onBack={() => router.back()} />
+
+      <View style={styles.searchWrap}>
+        <View style={[styles.searchBox, { backgroundColor: c.card, borderColor: c.border }]}>
+          <MaterialCommunityIcons name="magnify" size={20} color={c.textSecondary} />
+          <TextInput
+            style={[styles.searchInput, { color: c.textPrimary }]}
+            placeholder="Search by name, email or property"
+            placeholderTextColor={c.textSecondary}
+            value={searchText}
+            onChangeText={setSearchText}
+            autoCorrect={false}
+            autoCapitalize="none"
+            clearButtonMode="while-editing"
+            accessibilityLabel="Search people"
           />
-        </TouchableOpacity>
-        <ThemedText style={[styles.headerTitle, { color: textPrimaryColor }]}>
-          Start Chat
-        </ThemedText>
-        <View style={{ width: 24 }} />
+        </View>
       </View>
 
-      {/* Search Bar */}
-      <View style={styles.searchContainer}>
-        <MaterialCommunityIcons
-          name="magnify"
-          size={20}
-          color={textSecondaryColor}
-          style={styles.searchIcon}
-        />
-        <TextInput
-          style={[
-            styles.searchInput,
-            {
-              color: textPrimaryColor,
-              backgroundColor: inputBgColor,
-              borderColor: borderColor,
-            },
-          ]}
-          placeholder="Search tenants..."
-          placeholderTextColor={textSecondaryColor}
-          value={searchText}
-          onChangeText={setSearchText}
-        />
-        {searchText.length > 0 && (
-          <TouchableOpacity onPress={() => setSearchText('')}>
-            <MaterialCommunityIcons
-              name="close-circle"
-              size={20}
-              color={textSecondaryColor}
-            />
-          </TouchableOpacity>
-        )}
-      </View>
-
-      {/* Tenants List */}
-      {filteredPeople.length > 0 ? (
-        <FlatList
-            data={filteredPeople}
-          renderItem={renderTenant}
-          keyExtractor={(item) => item.id}
-          contentContainerStyle={styles.listContent}
-        />
+      {loading ? (
+        <View style={styles.center}>
+          <ActivityIndicator size="large" color={c.primary} />
+        </View>
       ) : (
-        renderEmptyState()
+        <SectionList
+          sections={sections}
+          keyExtractor={(item) => item.id}
+          renderItem={renderPerson}
+          renderSectionHeader={({ section }) => (
+            <ThemedText style={[styles.sectionTitle, { color: c.textSecondary }]}>
+              {section.title.toUpperCase()}
+            </ThemedText>
+          )}
+          stickySectionHeadersEnabled={false}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
+          contentContainerStyle={
+            sections.length === 0 ? styles.emptyContent : [styles.listContent, { paddingBottom: insets.bottom + 16 }]
+          }
+          ListEmptyComponent={
+            <EmptyState
+              icon={searchText ? 'account-search-outline' : 'account-multiple-outline'}
+              title={searchText ? 'No matches' : 'No one to message yet'}
+              message={
+                searchText
+                  ? `Nobody matches “${searchText}”.`
+                  : 'Tenants and applicants for your properties will appear here.'
+              }
+            />
+          }
+        />
       )}
     </ThemedView>
   );
@@ -394,90 +344,94 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
   },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 16,
-    paddingBottom: 12,
-  },
-  headerTitle: {
-    fontSize: 18,
-    fontWeight: '700',
+  center: {
     flex: 1,
-    textAlign: 'center',
+    justifyContent: 'center',
+    alignItems: 'center',
   },
-  searchContainer: {
+  searchWrap: {
+    paddingHorizontal: 16,
+    paddingTop: 12,
+  },
+  searchBox: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 16,
-    paddingVertical: 12,
     gap: 8,
-  },
-  searchIcon: {
-    marginRight: 4,
+    paddingHorizontal: 12,
+    minHeight: 44,
+    borderRadius: 12,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   searchInput: {
     flex: 1,
-    borderWidth: 1,
-    borderRadius: 8,
-    paddingHorizontal: 12,
+    fontSize: 16,
     paddingVertical: 10,
-    fontSize: 14,
   },
   listContent: {
-    padding: 12,
+    paddingHorizontal: 16,
   },
-  tenantCard: {
+  emptyContent: {
+    flexGrow: 1,
+  },
+  sectionTitle: {
+    fontSize: 13,
+    fontWeight: '600',
+    letterSpacing: 0.5,
+    marginTop: 20,
+    marginBottom: 8,
+    marginLeft: 4,
+  },
+  row: {
     flexDirection: 'row',
-    padding: 12,
-    marginBottom: 10,
-    borderRadius: 12,
     alignItems: 'center',
+    paddingLeft: 14,
     gap: 12,
   },
-  avatar: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
-    justifyContent: 'center',
-    alignItems: 'center',
+  rowFirst: {
+    borderTopLeftRadius: 16,
+    borderTopRightRadius: 16,
   },
-  tenantContent: {
+  rowLast: {
+    borderBottomLeftRadius: 16,
+    borderBottomRightRadius: 16,
+  },
+  rowBody: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingVertical: 12,
+    paddingRight: 14,
+    minHeight: 68,
+  },
+  rowText: {
     flex: 1,
   },
-  tenantName: {
+  nameLine: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  name: {
+    flexShrink: 1,
     fontSize: 16,
     fontWeight: '600',
-    marginBottom: 4,
   },
-  tenantEmail: {
-    fontSize: 12,
-    marginBottom: 4,
+  chip: {
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 8,
   },
-  tenantProperty: {
-    fontSize: 12,
+  chipText: {
+    fontSize: 11,
+    fontWeight: '700',
   },
-  centerContainer: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  emptyContainer: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    paddingHorizontal: 32,
-  },
-  emptyText: {
-    fontSize: 18,
-    fontWeight: '600',
-    marginTop: 16,
-  },
-  emptySubtext: {
+  secondary: {
     fontSize: 14,
-    fontWeight: '400',
-    marginTop: 8,
-    textAlign: 'center',
+    marginTop: 2,
+  },
+  tertiary: {
+    fontSize: 13,
+    marginTop: 1,
   },
 });

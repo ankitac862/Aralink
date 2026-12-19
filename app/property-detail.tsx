@@ -23,6 +23,10 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
 import { DeleteConfirmDialog } from '@/components/delete-confirm-dialog';
+import { DocumentsCard } from '@/components/documents-card';
+import { PropertyEtransferCard } from '@/components/property-etransfer-card';
+import { PropertyNoticesCard } from '@/components/posted-notices';
+import { PropertyPeopleCard } from '@/components/property-people-card';
 import { useColorScheme } from '@/hooks/use-color-scheme';
 import { checkEntityHasTenant, createLease, DbLease, DbTransaction, deleteImage, fetchLeasesByProperty, fetchTransactionsByProperty, replaceLeaseDocument, STORAGE_BUCKETS, updateLeaseInDb, uploadLeaseDocument, uploadMultipleImages } from '@/lib/supabase';
 import { getFullAddressWithUnit } from '@/lib/addressUtils';
@@ -651,9 +655,12 @@ export default function PropertyDetailScreen() {
               />
             </TouchableOpacity>
           )}
-        <TouchableOpacity onPress={handleDeleteProperty} style={{ marginLeft: 4 }}>
-          <MaterialCommunityIcons name="trash-can-outline" size={22} color="#ef4444" />
-        </TouchableOpacity>
+        {/* Only the landlord can delete a property; managers can't. */}
+        {user?.role !== 'manager' && (
+          <TouchableOpacity onPress={handleDeleteProperty} style={{ marginLeft: 4 }}>
+            <MaterialCommunityIcons name="trash-can-outline" size={22} color="#ef4444" />
+          </TouchableOpacity>
+        )}
         </View>
       </View>
 
@@ -891,6 +898,12 @@ export default function PropertyDetailScreen() {
             </View>
           )}
             </View>
+
+        {/* Rent payments: e-Transfer email for the tenant Pay rent screen (self-contained) */}
+        {!!property.id && <PropertyEtransferCard propertyId={property.id} />}
+        {!!property.id && <PropertyNoticesCard propertyId={property.id} />}
+        {!!property.id && <DocumentsCard propertyId={property.id} />}
+        {!!property.id && <PropertyPeopleCard propertyId={property.id} />}
 
         {/* Utilities Section */}
         <View style={[styles.section, !isEditMode && styles.readOnlySection]}>

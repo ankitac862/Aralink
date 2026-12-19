@@ -55,6 +55,8 @@ export interface SendLeaseResponse {
   success: boolean;
   status?: string;
   emailSent?: boolean;
+  /** Why the email was not delivered, when emailSent is false. */
+  emailWarning?: string;
   notificationSent?: boolean;
   error?: string;
 }

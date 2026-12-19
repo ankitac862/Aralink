@@ -94,7 +94,6 @@ export default function TenantMaintenanceRequestDetailsScreen() {
         {/* Details */}
         <View style={[styles.card, { backgroundColor: t.card }]}>
           <DetailRow icon="tag" label="Category" value={request.category} />
-          <DetailRow icon="alert-circle" label="Urgency" value={request.urgency} />
           <DetailRow
             icon="calendar-clock"
             label="Availability"

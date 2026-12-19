@@ -11,7 +11,7 @@
  */
 
 import React, { useEffect, useState } from 'react';
-import { StyleSheet, TouchableOpacity, View, ActivityIndicator, Alert } from 'react-native';
+import { StyleSheet, ScrollView, TouchableOpacity, View, ActivityIndicator, Alert } from 'react-native';
 import { useRouter, useLocalSearchParams } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
@@ -31,7 +31,22 @@ const STEP_TITLES = [
   'Contact Info',
   'Term',
   'Rent',
+  'Services & Utilities',
+  'Deposits & Rules',
   'Review & Generate',
+];
+
+// Step number (1-8) → actual route file. Steps 6 and 7 are step6a/step6b,
+// and the final review is step6 — so the numbers do NOT map to `step${n}`.
+const STEP_ROUTES = [
+  '/lease-wizard/step1',
+  '/lease-wizard/step2',
+  '/lease-wizard/step3',
+  '/lease-wizard/step4',
+  '/lease-wizard/step5',
+  '/lease-wizard/step6a',
+  '/lease-wizard/step6b',
+  '/lease-wizard/step6',
 ];
 
 export default function LeaseWizardIndex() {
@@ -289,7 +304,8 @@ export default function LeaseWizardIndex() {
   };
 
   const handleStepPress = (step: number) => {
-    router.push(`/lease-wizard/step${step}` as any);
+    const route = STEP_ROUTES[step - 1] || STEP_ROUTES[0];
+    router.push(route as any);
   };
 
   const handleCancel = () => {
@@ -361,7 +377,11 @@ export default function LeaseWizardIndex() {
       </View>
 
       {/* Steps Overview */}
-      <View style={styles.stepsContainer}>
+      <ScrollView
+        style={styles.stepsContainer}
+        contentContainerStyle={styles.stepsContent}
+        showsVerticalScrollIndicator={false}
+      >
         {STEP_TITLES.map((title, index) => (
           <TouchableOpacity
             key={index}
@@ -406,7 +426,7 @@ export default function LeaseWizardIndex() {
             <MaterialCommunityIcons name="chevron-right" size={24} color={secondaryTextColor} />
           </TouchableOpacity>
         ))}
-      </View>
+      </ScrollView>
 
       {/* Start/Continue Button */}
       <View style={[styles.footer, { paddingBottom: insets.bottom + 16 }]}>
@@ -457,22 +477,24 @@ const styles = StyleSheet.create({
   progressBar: {
     flexDirection: 'row',
     alignItems: 'center',
+    alignSelf: 'stretch',
     marginBottom: 12,
   },
   stepIndicator: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
+    width: 28,
+    height: 28,
+    borderRadius: 14,
     alignItems: 'center',
     justifyContent: 'center',
   },
   stepNumber: {
-    fontSize: 14,
+    fontSize: 12,
     fontWeight: '700',
   },
   stepConnector: {
-    width: 24,
+    flex: 1,
     height: 2,
+    marginHorizontal: 2,
   },
   stepTitle: {
     fontSize: 16,
@@ -481,7 +503,10 @@ const styles = StyleSheet.create({
   stepsContainer: {
     flex: 1,
     paddingHorizontal: 16,
+  },
+  stepsContent: {
     gap: 12,
+    paddingBottom: 12,
   },
   stepCard: {
     flexDirection: 'row',

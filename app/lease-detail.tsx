@@ -40,8 +40,12 @@ import {
   deleteLeaseWithCleanup,
   replaceLeaseDocument,
   isLeaseFullySigned,
+  cancelLeaseEarlyEnd,
+  fetchManagedPropertyIds,
 } from '@/lib/supabase';
+import { startUploadSignedLease } from '@/utils/uploadSignedLease';
 import { LeaseManageDialog, LeaseManageAction } from '@/components/lease-manage-dialog';
+import { EndLeaseSheet } from '@/components/end-lease-sheet';
 import * as DocumentPicker from 'expo-document-picker';
 import { fmtDate, fmtDateTime } from '@/lib/dateUtils';
 import {
@@ -70,108 +74,46 @@ export default function LeaseDetailScreen() {
     isLoading: boolean;
   }>({ visible: false, action: 'delete', isLoading: false });
   const isPickingFileRef = useRef(false);
+  const [showEndLeaseSheet, setShowEndLeaseSheet] = useState(false);
+  // Property manager of this lease's property: same lease actions as the landlord.
+  const [managesProperty, setManagesProperty] = useState(false);
 
-  const handleUploadFinalSignature = async () => {
-    try {
-      if (user?.role !== 'landlord') {
-        Alert.alert('Not allowed', 'Only the landlord can countersign and finalize the lease.');
-        return;
-      }
-
-      const result = await DocumentPicker.getDocumentAsync({
-        type: 'application/pdf',
-        copyToCacheDirectory: true,
-      });
-
-      if (result.canceled) return;
-
-      setIsProcessing(true);
-      const uploadResult = await uploadLeaseDocument(
-        result.assets[0].uri,
-        lease!.id,
-        user!.id
-      );
-
-      if (uploadResult.success) {
-        await updateLeaseInDb(lease!.id, {
-          status: 'signed_pending_move_in',
-          // landlord-countersigned PDF has both signatures — replaces tenant-signed copy
-          signed_pdf_url: uploadResult.url,
-          document_url: uploadResult.url,
-          version: 3,
-        });
-
-        const runApplicantTenantLink = async () => {
-          if (!lease?.application_id) return;
-          setIsProcessing(true);
-          try {
-            const conv = await convertApplicantToTenant({
-              applicationId: lease.application_id,
-              propertyId: lease.property_id,
-              unitId: lease.unit_id,
-              subUnitId: undefined,
-              leaseId: lease.id,
-              startDate: lease.effective_date,
-              landlordFinalize: true,
-            });
-            if (conv?.tenant) {
-              Alert.alert('Success', 'Applicant linked as a tenant on this lease.');
-            } else {
-              Alert.alert(
-                'Notice',
-                'Final PDF saved, but tenant linking did not complete. Use Convert to tenant from this screen, Applications, or All Leases.',
-              );
-            }
-          } catch (convErr) {
-            console.error('convertApplicantToTenant after v3:', convErr);
-            Alert.alert(
-              'Lease saved',
-              'Final PDF uploaded, but linking failed. You can tap Convert to tenant when ready.',
-            );
-          } finally {
+  const handleCancelScheduledEnd = () => {
+    if (!lease) return;
+    Alert.alert(
+      'Keep this lease?',
+      'The scheduled early end will be cancelled and the lease continues as normal. The tenant will be notified.',
+      [
+        { text: 'Not now', style: 'cancel' },
+        {
+          text: 'Keep lease',
+          onPress: async () => {
+            setIsProcessing(true);
+            const result = await cancelLeaseEarlyEnd(lease.id);
             setIsProcessing(false);
+            if (!result.success) {
+              Alert.alert('Could not cancel', result.error || 'Please try again.');
+              return;
+            }
             loadLease();
-          }
-        };
+          },
+        },
+      ]
+    );
+  };
 
-        // Applicant leases: landlord chooses to link tenant_id now or later (not automatic).
-        if (lease?.application_id) {
-          Alert.alert(
-            'Lease Finalized',
-            'The lease is fully signed! Would you like to add this applicant as an official tenant now? You can do this later from this screen, Applications, or All Leases.',
-            [
-              {
-                text: 'Later',
-                style: 'cancel',
-                onPress: () => {
-                  Alert.alert(
-                    'Saved',
-                    'Final signed lease (v3) uploaded. Link the tenant whenever you are ready.',
-                  );
-                  loadLease();
-                },
-              },
-              {
-                text: 'Convert now',
-                onPress: () => {
-                  void runApplicantTenantLink();
-                },
-              },
-            ],
-          );
-        } else {
-          Alert.alert('Success', 'Final signed lease (v3) uploaded successfully.');
-          loadLease();
-        }
-      } else {
-        throw new Error(uploadResult.error || 'Failed to upload lease');
-      }
-    } catch (error) {
-      console.error('Error uploading final signature:', error);
-      Alert.alert('Error', 'Failed to upload document');
-    } finally {
-      setIsProcessing(false);
+  const handleUploadFinalSignature = () => {
+    if (user?.role !== 'landlord' && !managesProperty) {
+      Alert.alert('Not allowed', 'Only the landlord or property manager can upload the final signed lease.');
+      return;
     }
+    if (!lease || !user?.id) return;
+    startUploadSignedLease({
+      leaseId: lease.id,
+      userId: user.id,
+      setBusy: setIsProcessing,
+      onDone: loadLease,
+    });
   };
 
   const handleConvertToTenant = async () => {
@@ -301,7 +243,7 @@ export default function LeaseDetailScreen() {
           // Revoke active property links (access control — no data deleted)
           await supabase
             .from('tenant_property_links')
-            .update({ status: 'past', link_end_date: new Date().toISOString(), updated_at: new Date().toISOString() })
+            .update({ status: 'removed', link_end_date: new Date().toISOString(), updated_at: new Date().toISOString() })
             .in('tenant_id', oldTenantIds)
             .eq('status', 'active');
 
@@ -316,7 +258,7 @@ export default function LeaseDetailScreen() {
         // Fallback: deactivate only the known tenant record's old links
         await supabase
           .from('tenant_property_links')
-          .update({ status: 'past', link_end_date: new Date().toISOString(), updated_at: new Date().toISOString() })
+          .update({ status: 'removed', link_end_date: new Date().toISOString(), updated_at: new Date().toISOString() })
           .eq('tenant_id', existingTenantId)
           .eq('status', 'active');
       }
@@ -354,6 +296,7 @@ export default function LeaseDetailScreen() {
   const onPrimaryColor = isDark ? '#0B0B0C' : '#FFFFFF';
   const successColor = '#10b981';
   const warningColor = '#f59e0b';
+  const dangerOutlineColor = isDark ? '#F87171' : '#DC2626';
 
   useFocusEffect(
     useCallback(() => {
@@ -386,7 +329,15 @@ export default function LeaseDetailScreen() {
       
       setLease(leaseData);
       setDocuments(docsData);
-      
+
+      // Landlords never manage properties, so this stays false for them.
+      if (leaseData?.property_id && user?.role === 'manager' && user?.id) {
+        const managedIds = await fetchManagedPropertyIds(user.id);
+        setManagesProperty(managedIds.includes(leaseData.property_id));
+      } else {
+        setManagesProperty(false);
+      }
+
       if (!leaseData) {
         Alert.alert('Error', 'Lease not found. You may not have permission to view this lease.');
       }
@@ -461,7 +412,12 @@ export default function LeaseDetailScreen() {
               });
 
               if (result.success) {
-                Alert.alert('Success', `Lease has been sent to ${tenantEmail}.`);
+                Alert.alert(
+                  'Lease sent',
+                  result.emailSent
+                    ? `The lease was emailed to ${tenantEmail}. When they email back the signed copy, tap "Upload Signed Lease".`
+                    : `The tenant can see the lease in the app, but the email to ${tenantEmail} could not be delivered${result.emailWarning ? ` (${result.emailWarning})` : ''}.`,
+                );
                 loadLease();
               } else {
                 Alert.alert('Error', result.error || 'Failed to send lease');
@@ -651,8 +607,9 @@ export default function LeaseDetailScreen() {
   }
 
   const formData = lease.form_data;
-  const isOwner = lease.user_id === user?.id;
-  const canSend = isOwner && ['generated', 'uploaded', 'sent'].includes(lease.status) && lease.document_url;
+  // The landlord who owns the lease, or the property manager of its property.
+  const isOwner = lease.user_id === user?.id || managesProperty;
+  const canSend = isOwner &&['generated', 'uploaded', 'sent'].includes(lease.status) && lease.document_url;
 
   return (
     <ThemedView style={[styles.container, { backgroundColor: bgColor }]}>
@@ -703,6 +660,42 @@ export default function LeaseDetailScreen() {
               <ThemedText style={styles.rejectionTitle}>Tenant's reason for rejection:</ThemedText>
               <ThemedText style={styles.rejectionReason}>{lease.rejection_reason}</ThemedText>
             </View>
+          </View>
+        )}
+
+        {/* Early end: scheduled (lease still active) or already ended */}
+        {!!lease.termination_date && (
+          <View style={[styles.card, { backgroundColor: cardBgColor, borderColor }]}>
+            <View style={styles.cardHeader}>
+              <MaterialCommunityIcons name="calendar-remove-outline" size={20} color={textColor} />
+              <ThemedText style={[styles.cardTitle, { color: textColor }]}>
+                {lease.status === 'terminated' ? 'Ended early' : 'Ending early'}
+              </ThemedText>
+            </View>
+            <View style={styles.infoRow}>
+              <ThemedText style={[styles.infoLabel, { color: secondaryTextColor }]}>
+                {lease.status === 'terminated' ? 'Last day' : 'Ends on'}
+              </ThemedText>
+              <ThemedText style={[styles.infoValue, { color: textColor }]}>
+                {formatDate(lease.termination_date)}
+              </ThemedText>
+            </View>
+            {!!lease.termination_reason && (
+              <View style={styles.infoRow}>
+                <ThemedText style={[styles.infoLabel, { color: secondaryTextColor }]}>Reason</ThemedText>
+                <ThemedText style={[styles.infoValue, { color: textColor }]}>{lease.termination_reason}</ThemedText>
+              </View>
+            )}
+            {isOwner && lease.status !== 'terminated' && (
+              <TouchableOpacity
+                style={[styles.outlineButton, { borderColor }]}
+                onPress={handleCancelScheduledEnd}
+                disabled={isProcessing}
+                accessibilityRole="button"
+              >
+                <ThemedText style={[styles.outlineButtonText, { color: textColor }]}>Cancel scheduled end</ThemedText>
+              </TouchableOpacity>
+            )}
           </View>
         )}
 
@@ -857,8 +850,9 @@ export default function LeaseDetailScreen() {
             </TouchableOpacity>
           )}
           
-          {/* Landlord countersign: shows after tenant uploads signed copy (v2) */}
-          {lease.status === 'signed' && user?.role === 'landlord' && (
+          {/* Final signed lease: the tenant signs outside the app and emails it back (status 'sent'),
+              or uploaded a signed copy in the app (legacy 'signed'). The landlord uploads the final PDF. */}
+          {(lease.status === 'sent' || lease.status === 'signed') && (user?.role === 'landlord' || managesProperty) && (
             <TouchableOpacity
               style={[styles.sendButton, { backgroundColor: '#f59e0b', marginBottom: 12 }]}
               onPress={handleUploadFinalSignature}
@@ -899,7 +893,7 @@ export default function LeaseDetailScreen() {
             <View style={[styles.sentBadge, { backgroundColor: `${successColor}15` }]}>
               <MaterialCommunityIcons name="check-circle" size={20} color={successColor} />
               <ThemedText style={[styles.sentBadgeText, { color: successColor }]}>
-                Lease has been sent to tenant
+                Sent to tenant. When they email back the signed copy, tap "Upload Signed Lease".
               </ThemedText>
             </View>
           )}
@@ -957,6 +951,20 @@ export default function LeaseDetailScreen() {
             </TouchableOpacity>
           )}
 
+          {/* End lease early — active or signed leases without a scheduled end */}
+          {['active', 'signed_pending_move_in'].includes(lease.status) && !lease.termination_date && (
+            <TouchableOpacity
+              style={[styles.sendButton, styles.endLeaseButton, { borderColor: dangerOutlineColor, marginBottom: 12 }]}
+              onPress={() => setShowEndLeaseSheet(true)}
+              disabled={isProcessing}
+              accessibilityRole="button"
+              accessibilityLabel="End lease early"
+            >
+              <MaterialCommunityIcons name="calendar-remove-outline" size={20} color={dangerOutlineColor} />
+              <ThemedText style={[styles.sendButtonText, { color: dangerOutlineColor }]}>End Lease Early</ThemedText>
+            </TouchableOpacity>
+          )}
+
           {/* Replace document — any status with a document, except terminated/rejected */}
           {!['terminated', 'rejected', 'draft'].includes(lease.status) && lease.document_url && (
             <TouchableOpacity
@@ -994,6 +1002,28 @@ export default function LeaseDetailScreen() {
         isLoading={manageDialog.isLoading}
         onCancel={() => setManageDialog(d => ({ ...d, visible: false }))}
         onConfirm={handleConfirmManage}
+      />
+
+      <EndLeaseSheet
+        visible={showEndLeaseSheet}
+        leaseId={lease.id}
+        tenantName={formData?.tenantNames?.filter(Boolean).join(', ')}
+        propertyLabel={formData?.unitAddress
+          ? `${formData.unitAddress.streetNumber} ${formData.unitAddress.streetName}`.trim()
+          : undefined}
+        leaseStartDate={lease.effective_date}
+        leaseEndDate={lease.expiry_date}
+        onClose={() => setShowEndLeaseSheet(false)}
+        onDone={(result) => {
+          setShowEndLeaseSheet(false);
+          loadLease();
+          Alert.alert(
+            result === 'ended' ? 'Lease ended' : 'Lease end scheduled',
+            result === 'ended'
+              ? 'The tenant no longer has access to this home. The lease stays in your records.'
+              : 'The lease will end automatically on the date you chose. The tenant has been notified.'
+          );
+        }}
       />
     </ThemedView>
   );
@@ -1149,6 +1179,22 @@ const styles = StyleSheet.create({
     color: '#fff',
     fontSize: 16,
     fontWeight: '700',
+  },
+  endLeaseButton: {
+    borderWidth: 1.5,
+    backgroundColor: 'transparent',
+  },
+  outlineButton: {
+    marginTop: 12,
+    minHeight: 44,
+    borderWidth: 1,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  outlineButtonText: {
+    fontSize: 15,
+    fontWeight: '600',
   },
   sentBadge: {
     flexDirection: 'row',

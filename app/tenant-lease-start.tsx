@@ -7,9 +7,19 @@ import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
 import { useColorScheme } from '@/hooks/use-color-scheme';
-import { useLeaseStore } from '@/store/leaseStore';
 import { useAuthStore } from '@/store/authStore';
-import { fetchPendingInvites } from '@/lib/supabase';
+import { fetchPendingInvites, findActiveApplicationForProperty } from '@/lib/supabase';
+
+const STATUS_LABELS: Record<string, string> = {
+  submitted: 'Submitted',
+  under_review: 'Under review',
+  approved: 'Approved',
+  lease_ready: 'Lease being prepared',
+  lease_sent: 'Lease sent to you',
+  lease_signed: 'Lease signed',
+  move_in_approved: 'Move-in approved',
+  completed: 'Completed',
+};
 
 export default function TenantLeaseStartScreen() {
   const colorScheme = useColorScheme();
@@ -23,7 +33,6 @@ export default function TenantLeaseStartScreen() {
     subUnitId?: string;
     inviteId?: string;
   }>();
-  const { tenantApplication, getTenantStatus } = useLeaseStore();
   const { user } = useAuthStore();
 
   console.log('🏠 TenantLeaseStart - Params received:', {
@@ -113,8 +122,32 @@ export default function TenantLeaseStartScreen() {
     checkPendingInvites();
   }, [user, isFromInvite, hasCheckedInvites]);
 
-  const status = getTenantStatus();
-  const hasApplication = !!tenantApplication;
+  // Has this user already applied for this property? Checked in the database (the lease
+  // store is in-memory only and not per property, so it forgot after an app restart).
+  const [existingApplication, setExistingApplication] = useState<{ id: string; status: string } | null>(null);
+  const [isCheckingExisting, setIsCheckingExisting] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!user?.id || !selectedPropertyId) {
+      setExistingApplication(null);
+      return;
+    }
+    setIsCheckingExisting(true);
+    findActiveApplicationForProperty(user.id, selectedPropertyId)
+      .then((app) => {
+        if (!cancelled) setExistingApplication(app);
+      })
+      .finally(() => {
+        if (!cancelled) setIsCheckingExisting(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.id, selectedPropertyId]);
+
+  const hasApplication = !!existingApplication;
+  const status = existingApplication?.status;
 
   const handleStartApplication = () => {
     if (!propertyAddress.trim()) {
@@ -161,10 +194,18 @@ export default function TenantLeaseStartScreen() {
 
       <ScrollView contentContainerStyle={styles.content}>
         <View style={[styles.card, { backgroundColor: cardBgColor, borderColor }]}>
-          <MaterialCommunityIcons name="file-document-outline" size={64} color={primaryColor} />
-          <ThemedText style={[styles.title, { color: textPrimaryColor }]}>Start Your Application</ThemedText>
+          <MaterialCommunityIcons
+            name={hasApplication ? 'file-check-outline' : 'file-document-outline'}
+            size={64}
+            color={primaryColor}
+          />
+          <ThemedText style={[styles.title, { color: textPrimaryColor }]}>
+            {hasApplication ? "You've Already Applied" : 'Start Your Application'}
+          </ThemedText>
           <ThemedText style={[styles.description, { color: textSecondaryColor }]}>
-            Complete your lease application in a few simple steps. We'll guide you through the process.
+            {hasApplication
+              ? 'Your application for this property has been submitted. You can follow its progress below.'
+              : "Complete your lease application in a few simple steps. We'll guide you through the process."}
           </ThemedText>
 
           {isLoadingInvites ? (
@@ -229,14 +270,18 @@ export default function TenantLeaseStartScreen() {
             <View style={styles.statusContainer}>
               <ThemedText style={[styles.statusLabel, { color: textSecondaryColor }]}>Current Status:</ThemedText>
               <ThemedText style={[styles.statusValue, { color: primaryColor }]}>
-                {status.replace('_', ' ').toUpperCase()}
+                {STATUS_LABELS[status] || status.replace(/_/g, ' ')}
               </ThemedText>
             </View>
           ) : null}
         </View>
 
         <View style={styles.buttonContainer}>
-          {hasApplication ? (
+          {isCheckingExisting ? (
+            <View style={[styles.primaryButton, { backgroundColor: primaryColor, opacity: 0.6 }]}>
+              <ActivityIndicator size="small" color={onPrimaryColor} />
+            </View>
+          ) : hasApplication ? (
             <TouchableOpacity
               style={[styles.primaryButton, { backgroundColor: primaryColor }]}
               onPress={() => router.push('/tenant-lease-status')}>

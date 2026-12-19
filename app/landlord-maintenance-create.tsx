@@ -44,12 +44,9 @@ const categoryOptions = [
   { label: 'Others', value: 'others', icon: 'dots-horizontal' },
 ];
 
-const urgencyLevels = [
-  { label: 'Low', value: 'low', icon: 'arrow-down' },
-  { label: 'Medium', value: 'medium', icon: 'alert' },
-  { label: 'High', value: 'high', icon: 'arrow-up' },
-  { label: 'Emergency', value: 'emergency', icon: 'medical-bag' },
-];
+// Urgency isn't asked for any more; maintenance_requests.urgency is NOT NULL, so every
+// request is saved with the same default the picker used to start on.
+const DEFAULT_URGENCY = 'low' as const;
 
 interface SelectedAddress {
   displayLabel: string;
@@ -74,7 +71,6 @@ export default function LandlordMaintenanceCreateScreen() {
   const [category, setCategory] = useState('general');
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
-  const [urgency, setUrgency] = useState<'low' | 'medium' | 'high' | 'emergency'>('low');
   const [availabilityDate, setAvailabilityDate] = useState(new Date());
   const [showDatePicker, setShowDatePicker] = useState(false);
   const [attachments, setAttachments] = useState<UploadedFile[]>([]);
@@ -156,7 +152,7 @@ export default function LandlordMaintenanceCreateScreen() {
           category: category as any,
           title,
           description,
-          urgency,
+          urgency: DEFAULT_URGENCY,
           availability: availabilityDate.toISOString(),
           permissionToEnter,
           attachments: attachments.map((a) => ({
@@ -238,29 +234,6 @@ export default function LandlordMaintenanceCreateScreen() {
               multiline
               numberOfLines={4}
             />
-          </FormInput>
-
-          <FormInput label="Urgency">
-            <View style={styles.urgencyRow}>
-              {urgencyLevels.map((level) => {
-                const active = urgency === level.value;
-                return (
-                  <TouchableOpacity
-                    key={level.value}
-                    style={[styles.urgencyCard, { backgroundColor: active ? t.accent : t.card, borderColor: active ? t.accent : t.border }]}
-                    onPress={() => setUrgency(level.value as any)}>
-                    <MaterialCommunityIcons
-                      name={level.icon as any}
-                      size={20}
-                      color={active ? t.onAccent : t.text}
-                    />
-                    <Text style={[styles.urgencyLabel, { color: active ? t.onAccent : t.text }]}>
-                      {level.label}
-                    </Text>
-                  </TouchableOpacity>
-                );
-              })}
-            </View>
           </FormInput>
 
           <FormInput label="Availability" description="When can maintenance access the unit?">
@@ -354,17 +327,6 @@ const styles = StyleSheet.create({
     fontSize: 15,
   },
   textArea: { minHeight: 100, textAlignVertical: 'top' },
-  urgencyRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
-  urgencyCard: {
-    borderWidth: 1,
-    borderRadius: 14,
-    paddingVertical: 10,
-    paddingHorizontal: 14,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  urgencyLabel: { fontWeight: '600' },
   availabilityButton: {
     flexDirection: 'row',
     alignItems: 'center',

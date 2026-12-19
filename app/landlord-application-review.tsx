@@ -10,12 +10,16 @@ import { useColorScheme } from '@/hooks/use-color-scheme';
 import { getApplicationById, approveApplication, rejectApplication, approveMoveInDate, supabase, DbLease } from '@/lib/supabase';
 import { useOntarioLeaseStore } from '@/store/ontarioLeaseStore';
 import { fmtDate } from '@/lib/dateUtils';
+import { useAuthStore } from '@/store/authStore';
+import { getLeaseStage } from '@/utils/leaseStage';
+import { startUploadSignedLease } from '@/utils/uploadSignedLease';
 
 export default function LandlordApplicationReviewScreen() {
   const colorScheme = useColorScheme();
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { id } = useLocalSearchParams();
+  const { user } = useAuthStore();
   const { resetWizard, updateFormData, setTenantId, setPropertyContext, beginLeaseEdit } = useOntarioLeaseStore();
 
   const [application, setApplication] = useState<any>(null);
@@ -106,27 +110,6 @@ export default function LandlordApplicationReviewScreen() {
     }
   };
 
-  const getLeaseStatusLabel = (status: string) => {
-    switch (status) {
-      case 'draft':
-        return 'Draft';
-      case 'generated':
-        return 'Created (PDF ready)';
-      case 'uploaded':
-        return 'Uploaded';
-      case 'sent':
-        return 'Waiting for tenant signature';
-      case 'signed':
-        return 'Waiting for landlord signature';
-      case 'signed_pending_move_in':
-        return 'Fully signed (pending move-in)';
-      case 'active':
-        return 'Active';
-      default:
-        return status;
-    }
-  };
-
   const canEditLease = (lease: DbLease | null) => {
     if (!lease) return false;
     if (lease.status === 'signed_pending_move_in' || lease.status === 'active') return false;
@@ -161,6 +144,46 @@ export default function LandlordApplicationReviewScreen() {
 
   const handleApprove = () => {
     setShowApprovalDialog(true);
+  };
+
+  const handleGenerateLease = async () => {
+    let coApplicantNames: string[] = [];
+    try {
+      const { data } = await supabase
+        .from('co_applicants')
+        .select('full_name')
+        .eq('application_id', id as string)
+        .order('applicant_order', { ascending: true });
+      coApplicantNames = (data || []).map((c: any) => c.full_name).filter(Boolean);
+    } catch (_) {}
+
+    resetWizard();
+    setTenantId(null, 'applicant', id as string);
+    setPropertyContext({
+      propertyId: application.property_id,
+      unitId: application.unit_id || undefined,
+      subUnitId: application.sub_unit_id || undefined,
+    });
+    updateFormData('tenantNames', [application.applicant_name || '', ...coApplicantNames]);
+    router.push({
+      pathname: '/lease-wizard/step1',
+      params: {
+        applicationId: id as string,
+        propertyId: application.property_id,
+        unitId: application.unit_id,
+        subUnitId: application.sub_unit_id,
+      },
+    });
+  };
+
+  const handleUploadSigned = () => {
+    if (!applicationLease || !user?.id) return;
+    startUploadSignedLease({
+      leaseId: applicationLease.id,
+      userId: user.id,
+      setBusy: setIsProcessing,
+      onDone: loadApplication,
+    });
   };
 
   const handleApproveWithTenant = async (action: 'now' | 'later') => {
@@ -396,6 +419,100 @@ export default function LandlordApplicationReviewScreen() {
       </View>
 
       <ScrollView contentContainerStyle={styles.content}>
+        {/* Status & next step — always first so the landlord sees where things stand */}
+        {(() => {
+          const stage = applicationLease ? getLeaseStage(applicationLease, application.applicant_name) : null;
+          const appStatus: string = application.status;
+          const view = stage
+            ? { color: stage.color, icon: stage.icon, badge: stage.badge, next: stage.next }
+            : appStatus === 'submitted' || appStatus === 'under_review'
+            ? { color: '#D97706', icon: 'account-clock-outline', badge: 'Needs your decision', next: 'Review the details below, then approve or reject at the bottom.' }
+            : appStatus === 'approved'
+            ? { color: '#4F46E5', icon: 'file-document-edit-outline', badge: 'Approved — no lease yet', next: 'Next step: create the lease for this applicant.' }
+            : appStatus === 'rejected'
+            ? { color: '#DC2626', icon: 'close-circle-outline', badge: 'Rejected', next: 'This application was rejected.' }
+            : { color: textSecondaryColor, icon: 'information-outline', badge: appStatus.charAt(0).toUpperCase() + appStatus.slice(1).replace(/_/g, ' '), next: '' };
+
+          return (
+            <View style={[styles.stageCard, { backgroundColor: cardBgColor, borderColor: view.color }]}>
+              <View style={styles.stageHeader}>
+                <View style={[styles.stageIcon, { backgroundColor: `${view.color}1A` }]}>
+                  <MaterialCommunityIcons name={view.icon as any} size={22} color={view.color} />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <ThemedText style={[styles.stageEyebrow, { color: textSecondaryColor }]}>
+                    {stage ? 'LEASE STATUS' : 'APPLICATION STATUS'}
+                  </ThemedText>
+                  <ThemedText style={[styles.stageBadge, { color: view.color }]}>{view.badge}</ThemedText>
+                </View>
+              </View>
+              {!!view.next && (
+                <ThemedText style={[styles.stageNext, { color: textPrimaryColor }]}>{view.next}</ThemedText>
+              )}
+
+              {/* Primary action for this stage */}
+              {stage?.canUploadSigned && (user?.role === 'landlord' || user?.role === 'manager') && (
+                <TouchableOpacity
+                  style={[styles.stagePrimary, { backgroundColor: primaryColor }]}
+                  onPress={handleUploadSigned}
+                  disabled={isProcessing}
+                  accessibilityRole="button">
+                  {isProcessing ? (
+                    <ActivityIndicator color={onPrimaryColor} />
+                  ) : (
+                    <>
+                      <MaterialCommunityIcons name="file-upload-outline" size={20} color={onPrimaryColor} />
+                      <ThemedText style={[styles.stagePrimaryText, { color: onPrimaryColor }]}>Upload Signed Lease</ThemedText>
+                    </>
+                  )}
+                </TouchableOpacity>
+              )}
+              {stage?.needsSend && (
+                <TouchableOpacity
+                  style={[styles.stagePrimary, { backgroundColor: primaryColor }]}
+                  onPress={() => router.push(`/lease-detail?id=${applicationLease!.id}`)}
+                  accessibilityRole="button">
+                  <MaterialCommunityIcons name="send" size={18} color={onPrimaryColor} />
+                  <ThemedText style={[styles.stagePrimaryText, { color: onPrimaryColor }]}>Open & Send Lease</ThemedText>
+                </TouchableOpacity>
+              )}
+              {!stage && appStatus === 'approved' && (
+                <TouchableOpacity
+                  style={[styles.stagePrimary, { backgroundColor: primaryColor }]}
+                  onPress={handleGenerateLease}
+                  accessibilityRole="button">
+                  <MaterialCommunityIcons name="file-document-edit-outline" size={18} color={onPrimaryColor} />
+                  <ThemedText style={[styles.stagePrimaryText, { color: onPrimaryColor }]}>Generate Lease</ThemedText>
+                </TouchableOpacity>
+              )}
+
+              {/* Secondary actions */}
+              {applicationLease && (
+                <View style={styles.stageSecondaryRow}>
+                  {!stage?.needsSend && (
+                    <TouchableOpacity
+                      style={[styles.stageSecondary, { borderColor }]}
+                      onPress={() => router.push(`/lease-detail?id=${applicationLease.id}`)}
+                      accessibilityRole="button">
+                      <MaterialCommunityIcons name="file-document-outline" size={18} color={textPrimaryColor} />
+                      <ThemedText style={[styles.stageSecondaryText, { color: textPrimaryColor }]}>View Lease</ThemedText>
+                    </TouchableOpacity>
+                  )}
+                  {canEditLease(applicationLease) && (
+                    <TouchableOpacity
+                      style={[styles.stageSecondary, { borderColor }]}
+                      onPress={() => handleEditLease(applicationLease)}
+                      accessibilityRole="button">
+                      <MaterialCommunityIcons name="pencil-outline" size={18} color={textPrimaryColor} />
+                      <ThemedText style={[styles.stageSecondaryText, { color: textPrimaryColor }]}>Edit Lease</ThemedText>
+                    </TouchableOpacity>
+                  )}
+                </View>
+              )}
+            </View>
+          );
+        })()}
+
         {/* Applicant Info Card */}
         <View style={[styles.applicantCard, { backgroundColor: cardBgColor, borderColor }]}>
           <View style={styles.applicantHeader}>
@@ -415,41 +532,6 @@ export default function LandlordApplicationReviewScreen() {
             </View>
           </View>
         </View>
-
-        {/* Lease (linked to this application) */}
-        {applicationLease && (
-          <View style={[styles.sectionCard, { backgroundColor: cardBgColor, borderColor }]}>
-            <ThemedText style={[styles.sectionTitle, { color: textPrimaryColor }]}>Lease</ThemedText>
-            <View style={styles.sectionContent}>
-              <View style={styles.infoRow}>
-                <ThemedText style={[styles.infoLabel, { color: textSecondaryColor }]}>Status</ThemedText>
-                <ThemedText style={[styles.infoValue, { color: textPrimaryColor }]}>
-                  {getLeaseStatusLabel(applicationLease.status)}
-                </ThemedText>
-              </View>
-
-              <View style={{ flexDirection: 'row', gap: 12, marginTop: 12, flexWrap: 'wrap' }}>
-                <TouchableOpacity
-                  style={[styles.approveButton, { backgroundColor: primaryColor, paddingVertical: 10, flex: 1, minWidth: 140 }]}
-                  onPress={() => router.push(`/lease-detail?id=${applicationLease.id}`)}>
-                  <ThemedText style={[styles.approveButtonText, { color: onPrimaryColor }]}>Open Lease</ThemedText>
-                </TouchableOpacity>
-
-                {canEditLease(applicationLease) && (
-                  <TouchableOpacity
-                    style={[
-                      styles.rejectButton,
-                      { borderColor: primaryColor, paddingVertical: 10, flex: 1, minWidth: 140, alignItems: 'center', flexDirection: 'row', justifyContent: 'center', gap: 6 },
-                    ]}
-                    onPress={() => handleEditLease(applicationLease)}>
-                    <MaterialCommunityIcons name="pencil-outline" size={18} color={textPrimaryColor} />
-                    <ThemedText style={[styles.modalButtonTextOutline, { color: textPrimaryColor }]}>Edit Lease</ThemedText>
-                  </TouchableOpacity>
-                )}
-              </View>
-            </View>
-          </View>
-        )}
 
         {/* Personal Information */}
         <View style={[styles.sectionCard, { backgroundColor: cardBgColor, borderColor }]}>
@@ -766,17 +848,6 @@ export default function LandlordApplicationReviewScreen() {
           </View>
         )}
 
-        {/* Status Info - show if already processed */}
-        {application.status !== 'submitted' && application.status !== 'lease_signed' && (
-          <View style={[styles.statusCard, { backgroundColor: cardBgColor, borderColor }]}>
-            <ThemedText style={[styles.statusTitle, { color: textPrimaryColor }]}>
-              Status: {application.status.toUpperCase()}
-            </ThemedText>
-            <ThemedText style={[styles.statusText, { color: textSecondaryColor }]}>
-              This application has already been {application.status}.
-            </ThemedText>
-          </View>
-        )}
       </ScrollView>
 
       {/* Approval Dialog */}
@@ -1177,6 +1248,68 @@ const styles = StyleSheet.create({
   rejectButtonText: {
     fontSize: 16,
     fontWeight: '700',
+  },
+  stageCard: {
+    borderRadius: 16,
+    borderWidth: 1.5,
+    padding: 16,
+    marginBottom: 16,
+    gap: 12,
+  },
+  stageHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  stageIcon: {
+    width: 44,
+    height: 44,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  stageEyebrow: {
+    fontSize: 12,
+    fontWeight: '600',
+    letterSpacing: 0.6,
+  },
+  stageBadge: {
+    fontSize: 18,
+    fontWeight: '700',
+  },
+  stageNext: {
+    fontSize: 15,
+    lineHeight: 22,
+  },
+  stagePrimary: {
+    minHeight: 50,
+    borderRadius: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+  },
+  stagePrimaryText: {
+    fontSize: 16,
+    fontWeight: '700',
+  },
+  stageSecondaryRow: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  stageSecondary: {
+    flex: 1,
+    minHeight: 44,
+    borderRadius: 12,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  stageSecondaryText: {
+    fontSize: 15,
+    fontWeight: '600',
   },
   approveButton: {
     paddingVertical: 16,

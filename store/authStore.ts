@@ -3,6 +3,7 @@ import { Platform } from 'react-native';
 import { create } from 'zustand';
 
 import { clearCorruptedSession, getUserProfile, supabase, upsertUserProfile, UserProfile } from '@/lib/supabase';
+import { unregisterPushToken } from '@/lib/pushTokens';
 
 export type UserRole = 'landlord' | 'tenant' | 'manager' | 'ara_partner' | 'admin';
 
@@ -228,43 +229,50 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
     // Shared auth state listener — registered regardless of session state
     const registerListener = () => {
-      supabase.auth.onAuthStateChange(async (event, newSession) => {
-        try {
-          // Skip SIGNED_IN when a sign-in action is already in progress — the action
-          // itself will set the user state after completing its own checks (e.g. role
-          // detection for new social users). Allowing the listener to run concurrently
-          // causes a race where the user lands on the dashboard before role selection.
-          if (event === 'SIGNED_IN' && get().isLoading) return;
-
-          if (event === 'SIGNED_IN' && newSession?.user) {
-            const profile = await getUserProfile(newSession.user.id);
-            const role = (await getStorageValue('userRole')) as UserRole | null;
-            const authUser = toAuthUser(newSession.user, profile, role ?? undefined);
-            await setStorageValue('userRole', authUser.role);
-            set({ user: authUser, session: newSession });
-            subscribeToProfileChanges(newSession.user.id);
-          } else if (event === 'TOKEN_REFRESHED' && newSession?.user) {
-            // Use the in-memory role as primary source to prevent role flipping
-            const currentRole = get().user?.role;
-            const profile = await getUserProfile(newSession.user.id);
-            const authUser = toAuthUser(newSession.user, profile, currentRole ?? undefined);
-            set({ user: authUser, session: newSession });
-          } else if (event === 'SIGNED_OUT' || (event === 'TOKEN_REFRESHED' && !newSession)) {
-            // TOKEN_REFRESHED with no session = refresh token was invalid/expired
-            unsubscribeFromProfileChanges();
-            set({ user: null, session: null });
-          }
-        } catch (e) {
-          const msg = e instanceof Error ? e.message : String(e);
-          if (msg.includes('Refresh Token Not Found') || msg.includes('Invalid Refresh Token')) {
-            console.warn('Auth: refresh token expired, signing out.');
-            set({ user: null, session: null });
-            try { await clearCorruptedSession(); } catch { /* ignore */ }
-          } else {
-            console.warn('Auth state change error:', msg);
-          }
-        }
+      // supabase-js awaits this callback while holding its auth lock; any Supabase call
+      // awaited here (e.g. getUserProfile) needs that lock too and deadlocks every request.
+      // Defer the work so it runs after the lock is released.
+      supabase.auth.onAuthStateChange((event, newSession) => {
+        setTimeout(() => { void handleAuthEvent(event, newSession); }, 0);
       });
+    };
+
+    const handleAuthEvent = async (event: string, newSession: Session | null) => {
+      try {
+        // Skip SIGNED_IN when a sign-in action is already in progress — the action
+        // itself will set the user state after completing its own checks (e.g. role
+        // detection for new social users). Allowing the listener to run concurrently
+        // causes a race where the user lands on the dashboard before role selection.
+        if (event === 'SIGNED_IN' && get().isLoading) return;
+
+        if (event === 'SIGNED_IN' && newSession?.user) {
+          const profile = await getUserProfile(newSession.user.id);
+          const role = (await getStorageValue('userRole')) as UserRole | null;
+          const authUser = toAuthUser(newSession.user, profile, role ?? undefined);
+          await setStorageValue('userRole', authUser.role);
+          set({ user: authUser, session: newSession });
+          subscribeToProfileChanges(newSession.user.id);
+        } else if (event === 'TOKEN_REFRESHED' && newSession?.user) {
+          // Use the in-memory role as primary source to prevent role flipping
+          const currentRole = get().user?.role;
+          const profile = await getUserProfile(newSession.user.id);
+          const authUser = toAuthUser(newSession.user, profile, currentRole ?? undefined);
+          set({ user: authUser, session: newSession });
+        } else if (event === 'SIGNED_OUT' || (event === 'TOKEN_REFRESHED' && !newSession)) {
+          // TOKEN_REFRESHED with no session = refresh token was invalid/expired
+          unsubscribeFromProfileChanges();
+          set({ user: null, session: null });
+        }
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        if (msg.includes('Refresh Token Not Found') || msg.includes('Invalid Refresh Token')) {
+          console.warn('Auth: refresh token expired, signing out.');
+          set({ user: null, session: null });
+          try { await clearCorruptedSession(); } catch { /* ignore */ }
+        } else {
+          console.warn('Auth state change error:', msg);
+        }
+      }
     };
 
     // ── Step 1: Read local session from AsyncStorage (fast, no network) ──
@@ -537,6 +545,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
   signOut: async () => {
     unsubscribeFromProfileChanges();
+    // Before signing out (it needs the session): stop this phone getting this account's pushes.
+    await unregisterPushToken();
     try {
       await supabase.auth.signOut();
     } catch (error) {

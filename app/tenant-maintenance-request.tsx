@@ -40,12 +40,9 @@ const categoryOptions = [
   { label: 'Others', value: 'others', icon: 'dots-horizontal' },
 ];
 
-const urgencyLevels = [
-  { label: 'Low', value: 'low', icon: 'arrow-down' },
-  { label: 'Medium', value: 'medium', icon: 'alert' },
-  { label: 'High', value: 'high', icon: 'arrow-up' },
-  { label: 'Emergency', value: 'emergency', icon: 'medical-bag' },
-];
+// Urgency isn't asked for any more; maintenance_requests.urgency is NOT NULL, so every
+// request is saved with the same default the picker used to start on.
+const DEFAULT_URGENCY = 'low' as const;
 
 interface AddressOption {
   id: string;
@@ -76,7 +73,6 @@ export default function TenantMaintenanceRequestScreen() {
   const [category, setCategory] = useState('plumbing');
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
-  const [urgency, setUrgency] = useState<'low' | 'medium' | 'high' | 'emergency'>('low');
   const [availabilityDate, setAvailabilityDate] = useState(new Date());
   const [showDatePicker, setShowDatePicker] = useState(false);
   const [attachments, setAttachments] = useState<UploadedFile[]>([]);
@@ -108,6 +104,9 @@ export default function TenantMaintenanceRequestScreen() {
   useEffect(() => {
     async function loadAddresses() {
       if (!user?.id) { setLoadingAddress(false); return; }
+      // This screen can stay mounted underneath after a log-out; never run the tenant
+      // lookup (and its "No Property Found" alert) for a landlord/manager session.
+      if (user.role && user.role !== 'tenant') { setLoadingAddress(false); return; }
 
       try {
         // Step 1: tenant_property_links.tenant_id = tenants.id, NOT auth user id
@@ -310,7 +309,7 @@ export default function TenantMaintenanceRequestScreen() {
         category: category as any,
         title,
         description,
-        urgency,
+        urgency: DEFAULT_URGENCY,
         availability: availabilityDate.toISOString(),
         permissionToEnter,
         attachments: attachments.map(a => ({ uri: a.uri, type: a.mimeType || 'application/octet-stream' })),
@@ -322,7 +321,8 @@ export default function TenantMaintenanceRequestScreen() {
         return;
       }
 
-      router.push({ pathname: '/tenant-maintenance-confirmation', params: { id } });
+      // replace (not push) so the submitted form doesn't stay in the navigation stack
+      router.replace({ pathname: '/tenant-maintenance-confirmation', params: { id } });
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'Unknown error';
       Alert.alert('Error', 'Could not submit request: ' + msg);
@@ -334,7 +334,7 @@ export default function TenantMaintenanceRequestScreen() {
   if (loadingAddress) {
     return (
       <View style={[styles.container, { backgroundColor: bgColor, justifyContent: 'center', alignItems: 'center' }]}>
-        <ActivityIndicator size="large" color="#2196F3" />
+        <ActivityIndicator size="large" color={textColor} />
         <Text style={{ color: textColor, marginTop: 16, fontSize: 16 }}>Loading property information...</Text>
       </View>
     );
@@ -363,7 +363,7 @@ export default function TenantMaintenanceRequestScreen() {
 
         {/* ADDRESS — always visible, tappable when choices exist */}
         <View style={styles.addressGroup}>
-          <Text style={styles.addressLabel}>ADDRESS</Text>
+          <Text style={[styles.addressLabel, { color: subText }]}>ADDRESS</Text>
           <TouchableOpacity
             style={[styles.addressSelector, { backgroundColor: cardColor, borderColor: border }]}
             onPress={() => { if (hasMultipleChoices) setModalOpen(true); }}
@@ -391,7 +391,7 @@ export default function TenantMaintenanceRequestScreen() {
               placeholder="E.g., Leaky faucet in bathroom"
               value={title}
               onChangeText={setTitle}
-              placeholderTextColor="#94a3b8"
+              placeholderTextColor={subText}
             />
           </FormInput>
 
@@ -401,27 +401,10 @@ export default function TenantMaintenanceRequestScreen() {
               placeholder="What happened? When did you notice it? Any previous fixes attempted?"
               value={description}
               onChangeText={setDescription}
-              placeholderTextColor="#94a3b8"
+              placeholderTextColor={subText}
               multiline
               numberOfLines={5}
             />
-          </FormInput>
-
-          <FormInput label="Urgency">
-            <View style={styles.urgencyRow}>
-              {urgencyLevels.map(level => {
-                const active = urgency === level.value;
-                return (
-                  <TouchableOpacity
-                    key={level.value}
-                    style={[styles.urgencyCard, { backgroundColor: active ? accent : cardColor, borderColor: active ? accent : border }]}
-                    onPress={() => setUrgency(level.value as any)}>
-                    <MaterialCommunityIcons name={level.icon as any} size={22} color={active ? onAccent : textColor} />
-                    <Text style={[styles.urgencyLabel, { color: active ? onAccent : textColor }]}>{level.label}</Text>
-                  </TouchableOpacity>
-                );
-              })}
-            </View>
           </FormInput>
 
           <FormInput label="Availability" description="When can maintenance access the unit?">
@@ -465,10 +448,10 @@ export default function TenantMaintenanceRequestScreen() {
 
       <View style={[styles.footer, { paddingBottom: insets.bottom + 16, backgroundColor: cardColor, borderTopColor: border }]}>
         <TouchableOpacity
-          style={[styles.submitButton, submitting && { opacity: 0.6 }]}
+          style={[styles.submitButton, { backgroundColor: accent }, submitting && { opacity: 0.6 }]}
           onPress={handleSubmit}
           disabled={submitting}>
-          <Text style={styles.submitText}>{submitting ? 'Submitting...' : 'Submit Request'}</Text>
+          <Text style={[styles.submitText, { color: onAccent }]}>{submitting ? 'Submitting...' : 'Submit Request'}</Text>
         </TouchableOpacity>
       </View>
 
@@ -588,8 +571,8 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingBottom: 12,
   },
-  iconButton: { width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center' },
-  iconPlaceholder: { width: 40 },
+  iconButton: { width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center' },
+  iconPlaceholder: { width: 44 },
   appBarTitle: { fontSize: 18, fontWeight: '700' },
   content: { padding: 16, paddingBottom: 120, gap: 16 },
   card: { borderRadius: 18, padding: 20, gap: 12 },
@@ -622,17 +605,6 @@ const styles = StyleSheet.create({
     fontSize: 15,
   },
   textArea: { minHeight: 120, textAlignVertical: 'top' },
-  urgencyRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 12 },
-  urgencyCard: {
-    borderWidth: 1,
-    borderRadius: 14,
-    paddingVertical: 10,
-    paddingHorizontal: 18,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  urgencyLabel: { fontWeight: '600' },
   availabilityButton: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -660,8 +632,8 @@ const styles = StyleSheet.create({
     paddingTop: 12,
     borderTopWidth: 1,
   },
-  submitButton: { backgroundColor: '#16a34a', borderRadius: 16, paddingVertical: 16, alignItems: 'center' },
-  submitText: { color: '#fff', fontSize: 16, fontWeight: '700' },
+  submitButton: { borderRadius: 16, paddingVertical: 16, alignItems: 'center' },
+  submitText: { fontSize: 16, fontWeight: '700' },
 
   // Modal
   modalContainer: { flex: 1 },
@@ -673,8 +645,8 @@ const styles = StyleSheet.create({
     paddingVertical: 16,
     borderBottomWidth: 1,
   },
-  modalBackBtn: { width: 36, height: 36, alignItems: 'center', justifyContent: 'center' },
-  modalCloseBtn: { width: 36, height: 36, alignItems: 'center', justifyContent: 'center' },
+  modalBackBtn: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
+  modalCloseBtn: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
   modalTitle: { fontSize: 18, fontWeight: '700', flex: 1, textAlign: 'center' },
   breadcrumb: {
     flexDirection: 'row',

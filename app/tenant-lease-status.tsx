@@ -173,7 +173,7 @@ export default function TenantLeaseStatusScreen() {
             <View style={[styles.card, { backgroundColor: cardBgColor, borderColor }]}>
               <ThemedText style={[styles.bodyText, { color: textSecondaryColor }]}>
                 No lease has been created for this application yet. When the landlord generates and sends the lease,
-                you will see it here and under My Leases.
+                you will see it here and under My documents.
               </ThemedText>
             </View>
           )}

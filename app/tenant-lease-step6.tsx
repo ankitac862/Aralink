@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { StyleSheet, ScrollView, TouchableOpacity, View, TextInput, Checkbox, ActivityIndicator } from 'react-native';
+import { Alert, StyleSheet, ScrollView, TouchableOpacity, View, TextInput, Checkbox, ActivityIndicator } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
@@ -143,7 +143,14 @@ export default function TenantLeaseStep6Screen() {
       router.push('/tenant-lease-submitted');
     } catch (error) {
       console.error('❌ Submission error:', error);
-      // Show error to user
+      if ((error as { alreadyApplied?: boolean })?.alreadyApplied) {
+        Alert.alert(
+          'Already applied',
+          "You've already applied for this property. You can follow its progress on your application status page.",
+          [{ text: 'View status', onPress: () => router.replace('/tenant-lease-status') }]
+        );
+        return;
+      }
       alert('Failed to submit application. Please try again.');
     } finally {
       setIsSubmitting(false);
@@ -151,7 +158,10 @@ export default function TenantLeaseStep6Screen() {
   };
 
   const handleEdit = (step: number) => {
-    router.push(`/tenant-lease-step${step}`);
+    router.push({
+      pathname: `/tenant-lease-step${step}` as any,
+      params: { propertyId, unitId, subUnitId, inviteId },
+    });
   };
 
   const handleAddCoApplicant = () => {

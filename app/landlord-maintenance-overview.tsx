@@ -14,10 +14,13 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
-import { useMaintenanceStore } from '@/store/maintenanceStore';
+import { useMaintenanceStore, type MaintenanceRequest } from '@/store/maintenanceStore';
 import { StatusChip } from '@/components/maintenance/StatusChip';
+import { PropertyGroupHeader } from '@/components/property-group-header';
 import { useAuth } from '@/hooks/use-auth';
+import { useManagedProperties } from '@/hooks/use-managed-properties';
 import { fmtDate } from '@/lib/dateUtils';
+import { groupByProperty, type PropertyGroup } from '@/lib/groupByProperty';
 import { useColorScheme } from '@/hooks/use-color-scheme';
 
 const VIEWED_KEY = 'maintenance_viewed_ids';
@@ -29,6 +32,11 @@ const FILTERS = [
   { label: 'In Progress', value: 'in_progress' },
   { label: 'Resolved', value: 'resolved' },
 ];
+
+/** Property-manager layout: a header row per property, then its requests. */
+type ListRow =
+  | { kind: 'header'; key: string; group: PropertyGroup<MaintenanceRequest>; first: boolean }
+  | { kind: 'request'; key: string; request: MaintenanceRequest };
 
 export default function LandlordMaintenanceOverviewScreen() {
   const { requests, fetchRequests } = useMaintenanceStore();
@@ -55,6 +63,11 @@ export default function LandlordMaintenanceOverviewScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const [viewedIds, setViewedIds] = useState<Set<string>>(new Set());
 
+  // Property managers load every request on the properties they manage, grouped by property.
+  const isManager = user?.role === 'manager';
+  const listRole = isManager ? 'manager' : 'landlord';
+  const { byId: managedInfo, labelOf } = useManagedProperties(isManager);
+
   // Load viewed IDs from storage
   useEffect(() => {
     AsyncStorage.getItem(VIEWED_KEY).then((raw) => {
@@ -65,14 +78,14 @@ export default function LandlordMaintenanceOverviewScreen() {
   // Fetch requests on focus
   useFocusEffect(
     useCallback(() => {
-      if (user?.id) fetchRequests(user.id, 'landlord');
-    }, [user?.id])
+      if (user?.id) fetchRequests(user.id, listRole);
+    }, [user?.id, listRole])
   );
 
   const handleRefresh = async () => {
     if (user?.id) {
       setRefreshing(true);
-      await fetchRequests(user.id, 'landlord');
+      await fetchRequests(user.id, listRole);
       setRefreshing(false);
     }
   };
@@ -114,6 +127,83 @@ export default function LandlordMaintenanceOverviewScreen() {
     () => requests.filter((r) => r.status === 'new' || isUnseen(r.id)).length,
     [requests, viewedIds]
   );
+
+  const managerRows = useMemo<ListRow[]>(() => {
+    if (!isManager) return [];
+    const rows: ListRow[] = [];
+    groupByProperty(filteredRequests, (r) => r.propertyId, labelOf).forEach((group, index) => {
+      rows.push({ kind: 'header', key: `h-${group.propertyId ?? 'other'}`, group, first: index === 0 });
+      group.items.forEach((request) => rows.push({ kind: 'request', key: request.id, request }));
+    });
+    return rows;
+  }, [isManager, filteredRequests, labelOf]);
+
+  const renderRequestCard = (item: MaintenanceRequest) => {
+    const unseen = isUnseen(item.id);
+    return (
+      <TouchableOpacity
+        style={[
+          styles.card,
+          { backgroundColor: unseen ? unseenCardBg : cardBg },
+          unseen && { borderLeftWidth: 3, borderLeftColor: accent },
+        ]}
+        onPress={() => {
+          markViewed(item.id);
+          router.push({ pathname: '/landlord-maintenance-detail', params: { id: item.id } });
+        }}>
+        <View style={styles.cardHeader}>
+          <View style={styles.cardTitleRow}>
+            {unseen && <View style={styles.unseenDot} />}
+            <Text style={[styles.cardTitle, { color: textPrimary }]} numberOfLines={1}>{item.title}</Text>
+          </View>
+          <StatusChip status={item.status} />
+        </View>
+        <Text style={[styles.cardSubtitle, { color: textSecondary }]}>
+          {item.property} • {item.unit}
+        </Text>
+        <Text style={[styles.cardTenant, { color: textSecondary }]}>
+          {item.createdByRole === 'landlord'
+            ? 'Landlord'
+            : item.createdByRole === 'manager'
+            ? 'Property Manager'
+            : 'Tenant'}
+          {': '}{item.tenantName}
+        </Text>
+        <View style={styles.metaRow}>
+          <MaterialCommunityIcons name="calendar" size={16} color={textSecondary} />
+          <Text style={[styles.metaText, { color: textSecondary }]}>
+            Submitted {fmtDate(item.createdAt)} at{' '}
+            {new Date(item.createdAt).toLocaleTimeString()}
+          </Text>
+        </View>
+      </TouchableOpacity>
+    );
+  };
+
+  const renderManagerRow = (row: ListRow) => {
+    if (row.kind === 'request') return renderRequestCard(row.request);
+    const { group } = row;
+    const landlordName = group.propertyId ? managedInfo[group.propertyId]?.landlordName : null;
+    return (
+      <PropertyGroupHeader
+        title={group.label}
+        subtitle={landlordName ? `Landlord: ${landlordName}` : null}
+        count={group.items.length}
+        countNoun={group.items.length === 1 ? 'request' : 'requests'}
+        first={row.first}
+        isOther={!group.propertyId}
+        style={styles.groupHeader}
+      />
+    );
+  };
+
+  const emptyList = (
+    <View style={styles.empty}>
+      <MaterialCommunityIcons name="clipboard-check-outline" size={48} color={textSecondary} />
+      <Text style={[styles.emptyText, { color: textSecondary }]}>No requests found</Text>
+    </View>
+  );
+  const listContentStyle = { padding: 16, gap: 12, paddingBottom: insets.bottom + 96 };
 
   return (
     <View style={[styles.container, { backgroundColor: bg }]}>
@@ -160,59 +250,25 @@ export default function LandlordMaintenanceOverviewScreen() {
         })}
       </View>
 
-      <FlatList
-        data={filteredRequests}
-        keyExtractor={(item) => item.id}
-        contentContainerStyle={{ padding: 16, gap: 12, paddingBottom: insets.bottom + 96 }}
-        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={handleRefresh} />}
-        renderItem={({ item }) => {
-          const unseen = isUnseen(item.id);
-          return (
-            <TouchableOpacity
-              style={[
-                styles.card,
-                { backgroundColor: unseen ? unseenCardBg : cardBg },
-                unseen && { borderLeftWidth: 3, borderLeftColor: accent },
-              ]}
-              onPress={() => {
-                markViewed(item.id);
-                router.push({ pathname: '/landlord-maintenance-detail', params: { id: item.id } });
-              }}>
-              <View style={styles.cardHeader}>
-                <View style={styles.cardTitleRow}>
-                  {unseen && <View style={styles.unseenDot} />}
-                  <Text style={[styles.cardTitle, { color: textPrimary }]} numberOfLines={1}>{item.title}</Text>
-                </View>
-                <StatusChip status={item.status} />
-              </View>
-              <Text style={[styles.cardSubtitle, { color: textSecondary }]}>
-                {item.property} • {item.unit}
-              </Text>
-              <Text style={[styles.cardTenant, { color: textSecondary }]}>
-                {item.createdByRole === 'landlord'
-                  ? 'Landlord'
-                  : item.createdByRole === 'manager'
-                  ? 'Property Manager'
-                  : 'Tenant'}
-                {': '}{item.tenantName}
-              </Text>
-              <View style={styles.metaRow}>
-                <MaterialCommunityIcons name="calendar" size={16} color={textSecondary} />
-                <Text style={[styles.metaText, { color: textSecondary }]}>
-                  Submitted {fmtDate(item.createdAt)} at{' '}
-                  {new Date(item.createdAt).toLocaleTimeString()}
-                </Text>
-              </View>
-            </TouchableOpacity>
-          );
-        }}
-        ListEmptyComponent={
-          <View style={styles.empty}>
-            <MaterialCommunityIcons name="clipboard-check-outline" size={48} color={textSecondary} />
-            <Text style={[styles.emptyText, { color: textSecondary }]}>No requests found</Text>
-          </View>
-        }
-      />
+      {isManager ? (
+        <FlatList
+          data={managerRows}
+          keyExtractor={(row) => row.key}
+          contentContainerStyle={listContentStyle}
+          refreshControl={<RefreshControl refreshing={refreshing} onRefresh={handleRefresh} />}
+          renderItem={({ item }) => renderManagerRow(item)}
+          ListEmptyComponent={emptyList}
+        />
+      ) : (
+        <FlatList
+          data={filteredRequests}
+          keyExtractor={(item) => item.id}
+          contentContainerStyle={listContentStyle}
+          refreshControl={<RefreshControl refreshing={refreshing} onRefresh={handleRefresh} />}
+          renderItem={({ item }) => renderRequestCard(item)}
+          ListEmptyComponent={emptyList}
+        />
+      )}
 
       {/* FAB */}
       <TouchableOpacity
@@ -304,6 +360,8 @@ const styles = StyleSheet.create({
   cardTenant: { fontSize: 13 },
   metaRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   metaText: { fontSize: 12 },
+  // The list already puts 12pt between rows.
+  groupHeader: { marginTop: 8, marginBottom: 0 },
   empty: { alignItems: 'center', paddingTop: 60, gap: 12 },
   emptyText: { fontSize: 15 },
   fab: {

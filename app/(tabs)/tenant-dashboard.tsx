@@ -1,11 +1,12 @@
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import {
+  ActivityIndicator,
   Alert,
   AppState,
   AppStateStatus,
-  FlatList,
-  ListRenderItem,
+  Image,
+  RefreshControl,
   ScrollView,
   StyleSheet,
   TouchableOpacity,
@@ -13,36 +14,42 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useFocusEffect } from '@react-navigation/native';
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
 import { useColorScheme } from '@/hooks/use-color-scheme';
 import { useAuthStore } from '@/store/authStore';
-import { activateScheduledTenancyForUser, fetchTenantNotifications, fetchLeasesByTenant, DbLease } from '@/lib/supabase';
-import { fmtDateTime } from '@/lib/dateUtils';
+import {
+  activateScheduledTenancyForUser,
+  fetchTenantNotifications,
+  fetchLeasesByTenant,
+  fetchApplicantLeaseOverview,
+  DbLease,
+} from '@/lib/supabase';
 import { getActivityIconInfo } from '@/utils/activityIcon';
+import { NotificationBell } from '@/components/notification-bell';
+import { useUnreadNotificationsStore } from '@/store/unreadNotificationsStore';
+import { RentDueBanner } from '@/components/rent-due-banner';
+import { TenantNoticeBanner } from '@/components/tenant-notice-banner';
+import { toISODateLocal } from '@/lib/dateUtils';
+import { computeRentStatus, type RentDue } from '@/lib/rentStatus';
+import { dismissNotice, fetchMyNotices, fetchMyRentStatus, type TenantNotice } from '@/lib/tenantNotices';
 
 interface Announcement {
   id: string;
   icon: string;
   title: string;
   description: string;
-  date: string;
+  createdAt: string;
   type?: string;
   data?: any;
   is_read?: boolean;
 }
 
-interface QuickLink {
-  id: string;
-  icon: string;
-  label: string;
-  route: string;
-}
-
 interface PendingInvite {
   id: string;
+  notificationId?: string;
   inviteId?: string;
   propertyId: string;
   propertyAddress: string;
@@ -50,18 +57,131 @@ interface PendingInvite {
   subUnitId?: string;
 }
 
+interface ApplicationSummary {
+  id: string;
+  status: string;
+  propertyId?: string;
+  propertyLabel?: string;
+  leaseId?: string;
+  leaseStatus?: string;
+}
+
+// Lease statuses the tenant can open: sent to them or further. Earlier ones
+// (draft / generated / uploaded) are still the landlord's working copy.
+const TENANT_VISIBLE_LEASE_STATUSES = ['sent', 'pending_signature', 'signed', 'signed_pending_move_in', 'active'];
+
+function leaseStatusText(status?: string) {
+  switch (status) {
+    case 'sent':
+    case 'pending_signature':
+      return 'Sign & email to your landlord';
+    case 'signed':
+      return 'Signed by you · awaiting landlord';
+    case 'signed_pending_move_in':
+      return 'Fully signed';
+    case 'active':
+      return 'Active';
+    default:
+      return 'Ready to view';
+  }
+}
+
+interface QuickAction {
+  id: string;
+  icon: React.ComponentProps<typeof MaterialCommunityIcons>['name'];
+  label: string;
+  route: string;
+  /** Full-width row tile (with subtitle and chevron) instead of a half-width square. */
+  wide?: boolean;
+  subtitle?: string;
+}
+
+const QUICK_ACTIONS: QuickAction[] = [
+  { id: 'repair', icon: 'wrench-outline', label: 'Request a repair', route: '/tenant-maintenance-request' },
+  { id: 'requests', icon: 'clipboard-text-outline', label: 'My requests', route: '/tenant-maintenance-status' },
+  { id: 'leases', icon: 'folder-outline', label: 'My documents', route: '/tenant-leases' },
+  { id: 'message', icon: 'message-text-outline', label: 'Message landlord / manager', route: '/tenant-start-chat' },
+  {
+    id: 'pay',
+    icon: 'cash-multiple',
+    label: 'Pay rent',
+    subtitle: 'e-Transfer or record a payment',
+    route: '/pay-rent',
+    wide: true,
+  },
+];
+
+const APPLICATION_STEPS = ['Applied', 'In review', 'Approved', 'Lease', 'Move-in'];
+
+// Application statuses that mean "this application is still going" (so don't offer to start another).
+const ACTIVE_APPLICATION_STATUSES = [
+  'submitted',
+  'under_review',
+  'approved',
+  'lease_ready',
+  'lease_sent',
+  'lease_signed',
+  'move_in_approved',
+];
+
+/** Combines the application row with its lease so the dashboard reflects the furthest stage reached. */
+function effectiveApplicationStatus(app: ApplicationSummary): string {
+  const lease = app.leaseStatus;
+  if (app.status === 'rejected' || app.status === 'move_in_approved' || app.status === 'completed') return app.status;
+  if (lease === 'signed' || lease === 'signed_pending_move_in') return 'lease_signed';
+  if (lease === 'sent' || lease === 'pending_signature') return 'lease_sent';
+  return app.status;
+}
+
+function applicationStage(status: string): { completed: number; title: string; detail: string } {
+  switch (status) {
+    case 'submitted':
+      return { completed: 1, title: 'Application submitted', detail: 'Your landlord will review it soon.' };
+    case 'under_review':
+      return { completed: 1, title: 'Under review', detail: 'Your landlord is reviewing your application.' };
+    case 'approved':
+      return { completed: 3, title: 'Application approved', detail: 'Your landlord will send your lease next.' };
+    case 'lease_ready':
+      return { completed: 3, title: 'Lease being prepared', detail: 'Your landlord is preparing your lease.' };
+    case 'lease_sent':
+      return { completed: 3, title: 'Lease ready to sign', detail: 'Download it, sign it, and email the signed copy to your landlord.' };
+    case 'lease_signed':
+      return { completed: 4, title: 'Lease signed', detail: 'Waiting for your landlord to confirm move-in.' };
+    case 'move_in_approved':
+    case 'completed':
+      return { completed: 5, title: 'Move-in approved', detail: 'Your home will appear here on your move-in date.' };
+    case 'rejected':
+      return { completed: 0, title: 'Application not approved', detail: 'Contact your landlord for more details.' };
+    default:
+      return { completed: 0, title: 'Application in progress', detail: 'Finish and submit your application.' };
+  }
+}
+
+function initials(name?: string) {
+  const parts = (name || '').trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return '?';
+  return ((parts[0][0] || '') + (parts.length > 1 ? parts[parts.length - 1][0] : '')).toUpperCase();
+}
+
 export default function TenantDashboardScreen() {
   const colorScheme = useColorScheme();
   const router = useRouter();
+  const sharedUnreadNotifications = useUnreadNotificationsStore((st) => st.count);
   const insets = useSafeAreaInsets();
   const { user } = useAuthStore();
-  const [announcements, setAnnouncements] = useState<Announcement[]>([]);
-  const [tenantInfo, setTenantInfo] = useState<any>(null);
+  const [, setAnnouncements] = useState<Announcement[]>([]);
+  const [tenantInfo, setTenantInfo] = useState<{ name: string; email?: string; avatarUrl?: string } | null>(null);
   const [propertyInfo, setPropertyInfo] = useState<any>(null);
   const [rentStatus, setRentStatus] = useState<any>(null);
   const [coTenants, setCoTenants] = useState<any[]>([]);
   const [pendingInvites, setPendingInvites] = useState<PendingInvite[]>([]);
   const [pendingLeases, setPendingLeases] = useState<DbLease[]>([]);
+  const [application, setApplication] = useState<ApplicationSummary | null>(null);
+  const [notices, setNotices] = useState<TenantNotice[]>([]);
+  const [rentDue, setRentDue] = useState<RentDue | null>(null);
+  const [initialLoading, setInitialLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const openingInvite = useRef(false);
 
   const isDark = colorScheme === 'dark';
   const primaryColor = isDark ? '#FFFFFF' : '#111315';
@@ -69,29 +189,26 @@ export default function TenantDashboardScreen() {
   const bgColor = isDark ? '#0B0B0C' : '#F2F2F4';
   const cardBgColor = isDark ? '#1A1B1E' : '#FFFFFF';
   const textPrimaryColor = isDark ? '#FFFFFF' : '#111315';
-  const textSecondaryColor = isDark ? '#9BA1A6' : '#6E7377';
-  const warningColor = '#F5A623';
+  const textSecondaryColor = isDark ? '#9BA1A6' : '#5F6468';
+  const borderColor = isDark ? '#26282C' : '#E5E5E7';
+  const subtleBg = isDark ? '#222428' : '#F2F2F4';
+  const successColor = isDark ? '#34D399' : '#059669';
+  const dangerColor = isDark ? '#F87171' : '#DC2626';
+  const warnBg = isDark ? '#3A2A0A' : '#FEF3C7';
+  const warnBorder = isDark ? '#8A5A12' : '#FCD34D';
+  const warnText = isDark ? '#FDE68A' : '#92400E';
   const isApplicantOnly = !propertyInfo;
 
-  // Hide "Start Application" when the only pending invite is for the same
-  // property/unit/sub-unit the tenant is already assigned to.
-  const isPendingInviteForCurrentHome =
-    pendingInvites.length === 1 &&
-    !!propertyInfo &&
-    pendingInvites[0].propertyId === propertyInfo.propertyId &&
-    (pendingInvites[0].unitId || '') === (propertyInfo.unitId || '') &&
-    (pendingInvites[0].subUnitId || '') === (propertyInfo.subUnitId || '');
+  const loadAll = async () => {
+    // allSettled: one failing request must not leave the dashboard stuck on the spinner.
+    await Promise.allSettled([loadNotifications(), loadTenantData(), loadPendingLeases(), loadApplication(), loadAttention()]);
+    setInitialLoading(false);
+  };
 
-  const showStartApplicationButton = !isPendingInviteForCurrentHome;
-
-  // Load notifications when screen comes into focus
+  // Load data when screen comes into focus
   useFocusEffect(
     React.useCallback(() => {
-      if (user?.id) {
-        loadNotifications();
-        loadTenantData();
-        loadPendingLeases();
-      }
+      if (user?.id) loadAll();
     }, [user])
   );
 
@@ -101,89 +218,110 @@ export default function TenantDashboardScreen() {
     const subscription = AppState.addEventListener('change', (nextState: AppStateStatus) => {
       const prev = appStateRef.current;
       appStateRef.current = nextState;
-      if ((prev === 'background' || prev === 'inactive') && nextState === 'active') {
-        if (user?.id) {
-          loadNotifications();
-          loadTenantData();
-          loadPendingLeases();
-        }
+      if ((prev === 'background' || prev === 'inactive') && nextState === 'active' && user?.id) {
+        loadAll();
       }
     });
     return () => subscription.remove();
   }, [user?.id]);
+
+  const onRefresh = async () => {
+    setRefreshing(true);
+    await loadAll();
+    setRefreshing(false);
+  };
 
   const loadPendingLeases = async () => {
     if (!user?.id) return;
     try {
       const leases = await fetchLeasesByTenant(user.id);
       if (leases) {
-        // Find leases that are generated or sent to the tenant but not signed yet
-        const pending = leases.filter(l => l.status === 'sent' || l.status === 'generated' || l.status === 'pending_signature');
-        setPendingLeases(pending);
+        // Leases sent to the tenant and waiting for their signature. A merely "generated"
+        // lease hasn't been sent yet, so the landlord may still change it.
+        setPendingLeases(leases.filter((l) => ['sent', 'pending_signature'].includes(l.status as string)));
       }
     } catch (err) {
       console.error('Error loading pending leases:', err);
     }
   };
 
-  const loadTenantData = async () => {
-    if (!user?.id) {
-      console.log('⚠️ No user ID available');
-      return;
+  // Landlord notices + the rent-due banner. Both stay empty until the migration is run.
+  const loadAttention = async () => {
+    if (!user?.id) return;
+    const [noticeResult, rentResult] = await Promise.all([fetchMyNotices(), fetchMyRentStatus()]);
+    setNotices(noticeResult.notices);
+    setRentDue(rentResult.status ? computeRentStatus(rentResult.status, toISODateLocal(new Date())) : null);
+  };
+
+  const handleDismissNotice = async (noticeId: string) => {
+    setNotices((prev) => prev.filter((n) => n.id !== noticeId));
+    const { error } = await dismissNotice(noticeId);
+    if (error) {
+      Alert.alert('Could not hide notice', error);
+      loadAttention();
     }
-    
+  };
+
+  const loadApplication = async () => {
+    if (!user?.id) return;
+    try {
+      const { application: app, lease } = await fetchApplicantLeaseOverview(user.id);
+      if (!app?.id) {
+        setApplication(null);
+        return;
+      }
+      const propertyId = (app.property_id as string) || undefined;
+      let propertyLabel: string | undefined;
+      if (propertyId) {
+        const { supabase } = await import('@/lib/supabase');
+        const { data: property } = await supabase
+          .from('properties')
+          .select('name, address1, city')
+          .eq('id', propertyId)
+          .maybeSingle();
+        propertyLabel = property
+          ? [property.address1 || property.name, property.city].filter(Boolean).join(', ')
+          : undefined;
+      }
+      setApplication({
+        id: app.id as string,
+        status: (app.status as string) || 'submitted',
+        propertyId,
+        propertyLabel,
+        leaseId: lease?.id,
+        leaseStatus: lease?.status,
+      });
+    } catch (err) {
+      console.error('Error loading application overview:', err);
+    }
+  };
+
+  const loadTenantData = async () => {
+    if (!user?.id) return;
+
     try {
       await activateScheduledTenancyForUser(user.id);
 
       const { supabase } = await import('@/lib/supabase');
-      
-      console.log('🏠 Loading tenant data for user:', user.id);
-      
-      // Get tenant profile
-      const { data: profile, error: profileError } = await supabase
+
+      const { data: profile } = await supabase
         .from('profiles')
-        .select('full_name, email')
+        .select('full_name, email, avatar_url')
         .eq('id', user.id)
         .single();
-      
-      console.log('👤 Profile:', profile);
-      if (profileError) console.log('❌ Profile error:', profileError);
-      
-      // IMPORTANT: tenant_property_links.tenant_id points to tenants.id, NOT user.id
-      // So we need to first find the tenant record for this user
-      console.log('🔍 Step 1: Finding tenant record for user:', user.id);
-      const { data: tenantRecords, error: tenantError } = await supabase
+
+      // tenant_property_links.tenant_id points to tenants.id, NOT user.id,
+      // so find the tenant record for this user first.
+      const { data: tenantRecords } = await supabase
         .from('tenants')
-        .select('id, first_name, last_name, email, status')
+        .select('id, first_name, last_name, email, status, rent_amount')
         .eq('user_id', user.id)
         .order('created_at', { ascending: false });
-      
-      console.log('🔍 Found tenant records:', tenantRecords);
-      if (tenantError) console.log('❌ Tenant lookup error:', tenantError);
-      
-      // Filter to active tenant records only
-      const activeTenant = tenantRecords?.find(t => t.status === 'active') || tenantRecords?.[0];
-      
-      if (!activeTenant) {
-        console.log('⚠️ No tenant record found for this user');
-        // Try fallback: check if user.id is stored directly in tenant_property_links (old method)
-        const { data: directLinks } = await supabase
-          .from('tenant_property_links')
-          .select('id, tenant_id, status')
-          .eq('tenant_id', user.id);
-        
-        if (directLinks && directLinks.length > 0) {
-          console.log('✅ Found direct links (old method), count:', directLinks.length);
-        }
-      } else {
-        console.log('✅ Using tenant record:', activeTenant.id, activeTenant.first_name, activeTenant.last_name);
-      }
-      
+
+      const activeTenant = tenantRecords?.find((t) => t.status === 'active') || tenantRecords?.[0];
       const tenantIdToUse = activeTenant?.id || user.id;
-      
-      // Now get tenant property links for this tenant record
-      console.log('🔍 Step 2: Finding property links for tenant:', tenantIdToUse);
-      let { data: tenantLink, error: linkError } = await supabase
+
+      const { data: tenantLink, error: linkError } = await supabase
         .from('tenant_property_links')
         .select(`
           *,
@@ -211,85 +349,56 @@ export default function TenantDashboardScreen() {
         .order('created_at', { ascending: false })
         .limit(1)
         .maybeSingle();
-      
-      console.log('🏠 Active tenant link data:', tenantLink);
+
       if (linkError) console.log('❌ Tenant link error:', linkError);
-      
-      if (!tenantLink) {
-        console.log('ℹ️ No active property link found. User remains in applicant/pending mode.');
-      }
-      
-      // Set tenant info regardless of property link
+
       setTenantInfo({
-        name: activeTenant ? `${activeTenant.first_name} ${activeTenant.last_name}` : profile?.full_name || 'Tenant',
+        // Greet with the user's own account name (editable in Profile); fall back to the
+        // landlord-entered tenant record name only if the profile has none.
+        name:
+          profile?.full_name?.trim() ||
+          (activeTenant ? `${activeTenant.first_name} ${activeTenant.last_name}`.trim() : '') ||
+          'Tenant',
         email: activeTenant?.email || profile?.email,
+        avatarUrl: profile?.avatar_url || undefined,
       });
-      
+
       if (tenantLink && tenantLink.properties) {
         const prop = tenantLink.properties as any;
-        
-        // Build complete address with unit/subunit
-        let displayAddress = prop.name || 'Property';
-        const addressParts = [
-          prop.address1,
-          prop.address2,
-          prop.city,
-          prop.state,
-          prop.zip_code
-        ].filter(Boolean);
-        
-        if (addressParts.length > 0) {
-          displayAddress = addressParts.join(', ');
-        }
-        
-        // Determine unit name based on property type
-        let unitName: string | undefined;
-        
-        // For multi-unit properties: check unit first, then subunit
-        if (prop.property_type === 'multi_unit') {
-          unitName = tenantLink.units?.name || tenantLink.sub_units?.name;
-        } else {
-          // For single_unit, commercial, parking: only check subunit
-          unitName = tenantLink.sub_units?.name;
-        }
-        
-        // Add unit/subunit to address if available
-        if (unitName) {
-          displayAddress = `${displayAddress}, Unit ${unitName}`;
-        }
-        
-        console.log('✅ Setting property info:', {
-          propertyId: tenantLink.property_id,
-          propertyType: prop.property_type,
-          address: displayAddress,
-          unitName,
-          status: tenantLink.status,
-        });
-        
+
+        const street = [prop.address1, prop.address2].filter(Boolean).join(', ');
+        const cityLine = [prop.city, prop.state, prop.zip_code].filter(Boolean).join(', ');
+
+        // Show only the unit as part of the address (rooms/sub-units are not shown).
+        // Only multi-unit buildings (apartments) have a meaningful unit number; single-unit
+        // houses get an auto-created "Main Unit" placeholder, which we never show.
+        const rawUnit: string =
+          prop.property_type === 'multi_unit' ? (tenantLink.units?.name || '').trim() : '';
+        const unitName: string | undefined = rawUnit && !/^main unit$/i.test(rawUnit)
+          ? /^(unit|apt|apartment|suite)\b/i.test(rawUnit) ? rawUnit : `Unit ${rawUnit}`
+          : undefined;
+
         setPropertyInfo({
           propertyId: tenantLink.property_id,
           unitId: tenantLink.unit_id,
           subUnitId: tenantLink.sub_unit_id,
           name: prop.name,
-          address: displayAddress,
+          street: street || prop.name || 'Your home',
+          cityLine,
+          address: [street, cityLine].filter(Boolean).join(', '),
           unitName,
         });
-        
+
+        // Rent is stored on the tenant record; the link's rent_amount is usually empty.
         setRentStatus({
-          amount: tenantLink.rent_amount || 0,
-          dueDate: 'Monthly',
-          status: tenantLink.status === 'active' ? 'due_soon' : 'pending',
+          amount: Number(tenantLink.rent_amount) || Number((activeTenant as any)?.rent_amount) || 0,
         });
-        
-        // Load co-tenants for this tenant link
+
         await loadCoTenants(tenantLink.id);
       } else {
-        console.log('⚠️ No property link found for tenant record:', tenantIdToUse);
-        console.log('⚠️ User auth ID:', user.id);
-        console.log('⚠️ Tenant records found:', tenantRecords?.length || 0);
-        if (tenantRecords && tenantRecords.length > 1) {
-          console.log('⚠️ Multiple tenant records exist - showing only active or most recent');
-        }
+        setPropertyInfo(null);
+        setRentStatus(null);
+        setCoTenants([]);
       }
     } catch (error) {
       console.error('❌ Error loading tenant data:', error);
@@ -300,20 +409,17 @@ export default function TenantDashboardScreen() {
   const loadCoTenants = async (tenantLinkId: string) => {
     try {
       const { supabase } = await import('@/lib/supabase');
-      
       const { data, error } = await supabase
         .from('co_tenants')
         .select('*')
         .eq('tenant_id', tenantLinkId)
         .order('created_at', { ascending: true });
-      
+
       if (error) {
         console.error('Error loading co-tenants:', error);
         return;
       }
-      
       setCoTenants(data || []);
-      console.log(`✅ Loaded ${data?.length || 0} co-tenants`);
     } catch (error) {
       console.error('Error fetching co-tenants:', error);
     }
@@ -321,34 +427,17 @@ export default function TenantDashboardScreen() {
 
   const loadNotifications = async () => {
     if (!user?.id) return;
-    
-    console.log('🔔 Loading notifications for user:', user.id);
+
     const notifications = await fetchTenantNotifications(user.id);
-    console.log('🔔 Fetched notifications:', notifications.length);
-    
-    // Log each notification's data with detailed info
-    console.log('\n========== ALL NOTIFICATIONS ==========');
-    notifications.forEach((notif: any, index: number) => {
-      console.log(`\n📬 Notification ${index + 1}:`);
-      console.log('  ID:', notif.id);
-      console.log('  Type:', notif.type);
-      console.log('  Created:', notif.created_at);
-      console.log('  Property ID:', notif.data?.propertyId);
-      console.log('  Unit ID:', notif.data?.unitId);
-      console.log('  SubUnit ID:', notif.data?.subUnitId);
-      console.log('  Full data:', JSON.stringify(notif.data, null, 2));
-    });
-    console.log('\n========================================\n');
-    
-    // Convert notifications to activity feed format with full data
+
     const notificationAnnouncements: Announcement[] = notifications.map((notif: any) => ({
       id: notif.id,
       icon: getActivityIconInfo(notif.type).icon,
       title: notif.title,
       description: notif.message,
-      date: fmtDateTime(notif.created_at),
+      createdAt: notif.created_at,
       type: notif.type,
-      data: notif.data, // Store the full notification data
+      data: notif.data,
       is_read: notif.is_read,
     }));
 
@@ -359,509 +448,503 @@ export default function TenantDashboardScreen() {
         const propertyId = notifData.propertyId || '';
         const unitId = notifData.unitId || '';
         const subUnitId = notifData.subUnitId || '';
-        const fallbackAddress = propertyId ? `Property ID: ${propertyId.substring(0, 8)}...` : 'Property invite';
 
         return {
           id: `${propertyId}-${unitId}-${subUnitId}-${notif.id}`,
+          notificationId: notif.id,
           inviteId: notifData.inviteId || '',
           propertyId,
-          propertyAddress: notifData.propertyAddress || fallbackAddress,
+          propertyAddress: notifData.propertyAddress || 'Invited property',
           unitId,
           subUnitId,
         } as PendingInvite;
       })
-      .filter((invite) => !!invite.propertyId);
+      .filter((invite: PendingInvite) => !!invite.propertyId);
 
-    const uniqueInvites = inviteSummaries.filter((invite, index, all) => {
+    const uniqueInvites = inviteSummaries.filter((invite: PendingInvite, index: number, all: PendingInvite[]) => {
       const inviteKey = `${invite.propertyId}-${invite.unitId || ''}-${invite.subUnitId || ''}`;
       return index === all.findIndex((item) => `${item.propertyId}-${item.unitId || ''}-${item.subUnitId || ''}` === inviteKey);
     });
 
     setPendingInvites(uniqueInvites);
-
-    console.log('🔔 Notification announcements:', notificationAnnouncements.length);
-
+    useUnreadNotificationsStore.getState().refresh();
     // Show at most 3 most recent activity items
     setAnnouncements(notificationAnnouncements.slice(0, 3));
   };
 
-  const quickLinks: QuickLink[] = [
-    { id: '1', icon: 'file-document-multiple', label: 'My Leases', route: '/tenant-leases' },
-    { id: '2', icon: 'account-supervisor', label: 'Contact Us', route: '/(tabs)/messages' },
-    { id: '3', icon: 'folder-open', label: 'Documents', route: '/(tabs)/documents' },
-    { id: '4', icon: 'gavel', label: 'Community Rules', route: '/(tabs)/explore' },
-  ];
-
-  const handleActivityPress = async (item: Announcement) => {
-    const data = (item.data || {}) as Record<string, any>;
-
-    switch (item.type) {
-      case 'lease_received':
-      case 'lease':
-      case 'arrival_date_change_request':
-        router.push(data.leaseId ? `/tenant-lease-detail?id=${data.leaseId}` as any : '/tenant-leases' as any);
-        break;
-      case 'lease_rejected':
-        router.push('/tenant-leases' as any);
-        break;
-      case 'application':
-      case 'application_approved':
-      case 'application_rejected':
-        router.push('/tenant-lease-status' as any);
-        break;
-      case 'maintenance_request':
-      case 'maintenance_status_update':
-        router.push(
-          data.requestId ? `/tenant-maintenance-detail?id=${data.requestId}` as any : '/tenant-maintenance-status' as any
-        );
-        break;
-      default:
-        router.push('/notifications' as any);
-    }
-
+  const markRead = async (notificationId?: string) => {
+    if (!notificationId) return;
+    setAnnouncements((prev) => prev.map((a) => (a.id === notificationId ? { ...a, is_read: true } : a)));
     const { markNotificationAsRead } = await import('@/lib/supabase');
-    await markNotificationAsRead(item.id);
+    await markNotificationAsRead(notificationId);
   };
 
-  const renderAnnouncement: ListRenderItem<Announcement> = ({ item }) => {
-    const isInvite = item.type === 'invite';
-    const iconInfo = getActivityIconInfo(item.type || '');
-
-    const handleInviteClick = async () => {
-      if (!isInvite || !item.data) {
-        console.log('⚠️ Not an invite or no data:', { isInvite, hasData: !!item.data });
-        return;
-      }
-      
-      const notifData = item.data as any;
-      console.log('📨 CLICKED NOTIFICATION:');
-      console.log('  - Notification ID:', item.id);
-      console.log('  - Notification Date:', item.date);
-      console.log('  - Full data:', JSON.stringify(notifData, null, 2));
-      
-      // Extract property/unit/subunit IDs and address from notification
-      const propertyId = notifData.propertyId;
-      const propertyAddress = notifData.propertyAddress;
-      const unitId = notifData.unitId;
-      const subUnitId = notifData.subUnitId;
-      const inviteId = notifData.inviteId; // Get actual invite ID from notification data
-      
-      console.log('  - Extracted IDs:', { propertyId, unitId, subUnitId, inviteId });
-      console.log('  - Property Address from notification:', propertyAddress);
-      
-      if (!propertyId) {
-        console.error('❌ Missing propertyId in notification data');
-        Alert.alert('Error', 'This invite is missing property information.');
-        return;
-      }
-      
-      // Use address from notification if available, otherwise try to fetch
-      let fullAddress = propertyAddress;
-      
-      if (!fullAddress) {
-        console.log('⚠️ No address in notification, attempting to fetch property...');
+  /** Start (or continue) the application for one invited property. */
+  const openInvite = async (invite: PendingInvite) => {
+    if (openingInvite.current) return;
+    openingInvite.current = true;
+    try {
+      let address = invite.propertyAddress;
+      if (!address || address === 'Invited property') {
         const { fetchPropertyById } = await import('@/lib/supabase');
-        const property = await fetchPropertyById(propertyId);
-        
+        const property = await fetchPropertyById(invite.propertyId);
         if (!property) {
-          console.error('❌ Property not found:', propertyId);
           Alert.alert(
-            'Property Not Available',
-            'The property information for this invite could not be loaded. Please contact your landlord.',
-            [{ text: 'OK' }]
+            'Property not available',
+            'The property for this invite could not be loaded. Please contact your landlord.'
           );
           return;
         }
-        
-        fullAddress = [
-          property.address1,
-          property.address2,
-          property.city,
-          property.state,
-          property.zip_code
-        ].filter(Boolean).join(', ');
+        address = [property.address1, property.address2, property.city, property.state, property.zip_code]
+          .filter(Boolean)
+          .join(', ');
       }
-      
-      console.log('✅ Using address:', fullAddress);
-      
-      // Navigate to tenant-lease-start with all the data
-      router.push({
-        pathname: '/tenant-lease-start',
-        params: {
-          propertyId,
-          address: fullAddress,
-          unitId: unitId || '',
-          subUnitId: subUnitId || '',
-          inviteId: inviteId || '', // Use actual invite ID from notification data
-          fromInvite: 'true',
-        },
-      });
-      
-      // Mark notification as read
-      const { markNotificationAsRead } = await import('@/lib/supabase');
-      await markNotificationAsRead(item.id);
-    };
-    
-    return (
-      <TouchableOpacity
-        style={[
-          styles.announcementCard,
-          {
-            backgroundColor: cardBgColor,
-            shadowColor: '#000',
-            shadowOffset: { width: 0, height: 2 },
-            shadowOpacity: isDark ? 0.2 : 0.05,
-            shadowRadius: 4,
-          },
-        ]}
-        onPress={isInvite ? handleInviteClick : () => handleActivityPress(item)}>
-        <View
-          style={[
-            styles.announcementIconContainer,
-            { backgroundColor: isDark ? iconInfo.bgDark : iconInfo.bgLight },
-          ]}>
-          <MaterialCommunityIcons name={item.icon as any} size={18} color={isDark ? iconInfo.colorDark : iconInfo.colorLight} />
-        </View>
-        <View style={styles.announcementContent}>
-          <ThemedText style={[styles.announcementTitle, { color: textPrimaryColor }]}>
-            {item.title}
-          </ThemedText>
-          <ThemedText
-            style={[styles.announcementDescription, { color: textSecondaryColor }]}>
-            {item.description}
-          </ThemedText>
-          {isInvite && item.data?.propertyId && (
-            <ThemedText
-              style={[styles.announcementDate, { color: primaryColor, fontSize: 10, marginTop: 4 }]}>
-              Property ID: {item.data.propertyId.substring(0, 8)}...
-            </ThemedText>
-          )}
-          <ThemedText
-            style={[styles.announcementDate, { color: textSecondaryColor, opacity: 0.7 }]}>
-            {item.date}
-          </ThemedText>
-        </View>
-        {!item.is_read && (
-          <View style={[styles.unreadBadge, { backgroundColor: primaryColor }]} />
-        )}
-      </TouchableOpacity>
-    );
-  };
 
-  const renderQuickLink: ListRenderItem<QuickLink> = ({ item }) => (
-    <TouchableOpacity
-      style={[
-        styles.quickLinkCard,
-        { backgroundColor: `${primaryColor}20` },
-      ]}
-      onPress={() => router.push(item.route as any)}>
-      <View style={[styles.quickLinkIconContainer, { backgroundColor: `${primaryColor}40` }]}>
-        <MaterialCommunityIcons name={item.icon as any} size={24} color={primaryColor} />
-      </View>
-      <ThemedText style={[styles.quickLinkLabel, { color: textPrimaryColor }]} numberOfLines={2}>
-        {item.label}
-      </ThemedText>
-    </TouchableOpacity>
-  );
-
-  const handleStartApplicationPress = () => {
-    if (pendingInvites.length === 1) {
-      const invite = pendingInvites[0];
       router.push({
         pathname: '/tenant-lease-start',
         params: {
           propertyId: invite.propertyId,
-          address: invite.propertyAddress,
+          address,
           unitId: invite.unitId || '',
           subUnitId: invite.subUnitId || '',
           inviteId: invite.inviteId || '',
           fromInvite: 'true',
         },
       });
-      return;
+      await markRead(invite.notificationId);
+    } finally {
+      openingInvite.current = false;
     }
-
-    if (pendingInvites.length > 1) {
-      Alert.alert(
-        'Multiple Applications',
-        'You have invites for multiple properties. Open an invite from Announcements/Notifications to continue for a specific address.',
-        [{ text: 'Open Notifications', onPress: () => router.push('/notifications') }, { text: 'Cancel', style: 'cancel' }]
-      );
-      return;
-    }
-
-    router.push('/tenant-lease-start');
   };
+
+  // Invites still worth acting on: not for the home the tenant already lives in, and not for a
+  // property they already have an application going for.
+  const activeApplication =
+    application && ACTIVE_APPLICATION_STATUSES.includes(effectiveApplicationStatus(application)) ? application : null;
+  const actionableInvites = pendingInvites.filter((invite) => {
+    const isCurrentHome =
+      !!propertyInfo &&
+      invite.propertyId === propertyInfo.propertyId &&
+      (invite.unitId || '') === (propertyInfo.unitId || '') &&
+      (invite.subUnitId || '') === (propertyInfo.subUnitId || '');
+    const alreadyApplied = !!activeApplication && activeApplication.propertyId === invite.propertyId;
+    return !isCurrentHome && !alreadyApplied;
+  });
+
+  const firstName = tenantInfo?.name?.split(' ')[0] || 'there';
+  const hasPendingLease = pendingLeases.length > 0;
+
+  // ---------- UI pieces ----------
+
+  const SectionTitle = ({ title, action }: { title: string; action?: { label: string; onPress: () => void } }) => (
+    <View style={styles.sectionHeader}>
+      <ThemedText accessibilityRole="header" style={[styles.sectionTitle, { color: textPrimaryColor }]}>
+        {title}
+      </ThemedText>
+      {action && (
+        <TouchableOpacity onPress={action.onPress} hitSlop={8} accessibilityRole="button">
+          <ThemedText style={[styles.sectionAction, { color: textSecondaryColor }]}>{action.label}</ThemedText>
+        </TouchableOpacity>
+      )}
+    </View>
+  );
+
+  const renderHeader = () => (
+    <View style={[styles.header, { paddingTop: insets.top + 8, backgroundColor: bgColor }]}>
+      <TouchableOpacity
+        style={styles.userInfo}
+        onPress={() => router.push('/profile')}
+        accessibilityRole="button"
+        accessibilityLabel="Open profile">
+        <View style={[styles.avatar, { backgroundColor: isDark ? '#2A2C30' : '#E4E5E8' }]}>
+          {tenantInfo?.avatarUrl ? (
+            <Image source={{ uri: tenantInfo.avatarUrl }} style={styles.avatarImage} />
+          ) : (
+            <ThemedText style={[styles.avatarText, { color: textPrimaryColor }]}>
+              {initials(tenantInfo?.name)}
+            </ThemedText>
+          )}
+        </View>
+        <View style={styles.greetingWrap}>
+          <ThemedText style={[styles.greetingSmall, { color: textSecondaryColor }]}>Welcome back</ThemedText>
+          <ThemedText numberOfLines={1} style={[styles.greeting, { color: textPrimaryColor }]}>
+            {firstName}
+          </ThemedText>
+        </View>
+      </TouchableOpacity>
+      <NotificationBell
+        count={sharedUnreadNotifications}
+        onPress={() => router.push('/notifications' as any)}
+        iconColor={textPrimaryColor}
+        ringColor={bgColor}
+        max={9}
+        style={[styles.bellButton, { backgroundColor: cardBgColor }]}
+      />
+    </View>
+  );
+
+  const renderHomeCard = () => (
+    <View style={[styles.homeCard, { backgroundColor: primaryColor }]}>
+      <View style={styles.homeTop}>
+        <View style={[styles.homeIcon, { backgroundColor: isDark ? 'rgba(0,0,0,0.08)' : 'rgba(255,255,255,0.12)' }]}>
+          <MaterialCommunityIcons name="home-variant" size={26} color={onPrimaryColor} />
+        </View>
+        <View style={[styles.activePill, { backgroundColor: isDark ? 'rgba(5,150,105,0.15)' : 'rgba(52,211,153,0.18)' }]}>
+          <View style={[styles.activeDot, { backgroundColor: isDark ? '#059669' : '#34D399' }]} />
+          <ThemedText style={[styles.activePillText, { color: isDark ? '#047857' : '#A7F3D0' }]}>Active lease</ThemedText>
+        </View>
+      </View>
+      <ThemedText style={[styles.homeLabel, { color: onPrimaryColor, opacity: 0.65 }]}>YOUR HOME</ThemedText>
+      <ThemedText style={[styles.homeStreet, { color: onPrimaryColor }]}>
+        {[propertyInfo.unitName, propertyInfo.street].filter(Boolean).join(', ')}
+      </ThemedText>
+      {!!propertyInfo.cityLine && (
+        <ThemedText style={[styles.homeCity, { color: onPrimaryColor, opacity: 0.75 }]}>
+          {propertyInfo.cityLine}
+        </ThemedText>
+      )}
+      <View style={[styles.homeFooter, { borderTopColor: isDark ? 'rgba(0,0,0,0.1)' : 'rgba(255,255,255,0.14)' }]}>
+        <View>
+          <ThemedText style={[styles.homeFooterLabel, { color: onPrimaryColor, opacity: 0.65 }]}>Monthly rent</ThemedText>
+          <ThemedText style={[styles.homeRent, { color: onPrimaryColor }]}>
+            {rentStatus?.amount
+              ? `$${rentStatus.amount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+              : 'See lease'}
+          </ThemedText>
+        </View>
+        <TouchableOpacity
+          style={[styles.homeButton, { backgroundColor: onPrimaryColor }]}
+          onPress={() => router.push('/tenant-leases')}
+          accessibilityRole="button">
+          <ThemedText style={[styles.homeButtonText, { color: primaryColor }]}>View lease</ThemedText>
+          <MaterialCommunityIcons name="chevron-right" size={18} color={primaryColor} />
+        </TouchableOpacity>
+      </View>
+    </View>
+  );
+
+  const renderApplicationCard = (app: ApplicationSummary) => {
+    const status = effectiveApplicationStatus(app);
+    const stage = applicationStage(status);
+    const rejected = status === 'rejected';
+    const needsSignature = status === 'lease_sent' || hasPendingLease;
+    const canMessage = stage.completed >= 3 && !rejected;
+    const leaseVisible = !!app.leaseId && TENANT_VISIBLE_LEASE_STATUSES.includes(app.leaseStatus || '');
+    const leaseRoute = leaseVisible ? `/tenant-lease-detail?id=${app.leaseId}` : '/tenant-leases';
+
+    return (
+      <View style={[styles.card, { backgroundColor: cardBgColor }]}>
+        <View style={styles.appHeader}>
+          <View
+            style={[
+              styles.appIcon,
+              { backgroundColor: rejected ? (isDark ? '#3B1515' : '#FEE2E2') : isDark ? '#14321E' : '#D1FAE5' },
+            ]}>
+            <MaterialCommunityIcons
+              name={rejected ? 'file-remove-outline' : stage.completed >= 3 ? 'file-check-outline' : 'file-clock-outline'}
+              size={24}
+              color={rejected ? dangerColor : successColor}
+            />
+          </View>
+          <View style={styles.flex}>
+            <ThemedText style={[styles.cardEyebrow, { color: textSecondaryColor }]}>YOUR APPLICATION</ThemedText>
+            <ThemedText style={[styles.appTitle, { color: textPrimaryColor }]}>{stage.title}</ThemedText>
+          </View>
+        </View>
+
+        {!!app.propertyLabel && (
+          <View style={[styles.addressRow, { backgroundColor: subtleBg }]}>
+            <MaterialCommunityIcons name="map-marker-outline" size={18} color={textSecondaryColor} />
+            <ThemedText numberOfLines={2} style={[styles.addressText, { color: textPrimaryColor }]}>
+              {app.propertyLabel}
+            </ThemedText>
+          </View>
+        )}
+
+        {!rejected && (
+          <View
+            style={styles.steps}
+            accessible
+            accessibilityLabel={`Progress: step ${Math.min(stage.completed + 1, APPLICATION_STEPS.length)} of ${APPLICATION_STEPS.length}`}>
+            {APPLICATION_STEPS.map((label, index) => {
+              const done = index < stage.completed;
+              const current = index === stage.completed;
+              return (
+                <View key={label} style={styles.step}>
+                  <View style={styles.stepTrack}>
+                    <View
+                      style={[
+                        styles.stepLine,
+                        { backgroundColor: index === 0 ? 'transparent' : index <= stage.completed ? successColor : borderColor },
+                      ]}
+                    />
+                    <View
+                      style={[
+                        styles.stepDot,
+                        done
+                          ? { backgroundColor: successColor, borderColor: successColor }
+                          : current
+                          ? { backgroundColor: cardBgColor, borderColor: successColor }
+                          : { backgroundColor: cardBgColor, borderColor },
+                      ]}>
+                      {done && <MaterialCommunityIcons name="check" size={11} color="#FFFFFF" />}
+                    </View>
+                    <View
+                      style={[
+                        styles.stepLine,
+                        {
+                          backgroundColor:
+                            index === APPLICATION_STEPS.length - 1
+                              ? 'transparent'
+                              : index < stage.completed
+                              ? successColor
+                              : borderColor,
+                        },
+                      ]}
+                    />
+                  </View>
+                  <ThemedText
+                    numberOfLines={1}
+                    style={[
+                      styles.stepLabel,
+                      { color: done || current ? textPrimaryColor : textSecondaryColor, fontWeight: current ? '700' : '500' },
+                    ]}>
+                    {label}
+                  </ThemedText>
+                </View>
+              );
+            })}
+          </View>
+        )}
+
+        <ThemedText style={[styles.appDetail, { color: textSecondaryColor }]}>{stage.detail}</ThemedText>
+
+        {leaseVisible && (
+          <TouchableOpacity
+            style={[styles.leaseRow, { borderColor }]}
+            onPress={() => router.push(leaseRoute as any)}
+            accessibilityRole="button"
+            accessibilityLabel={`Your lease. ${leaseStatusText(app.leaseStatus)}. Open lease`}>
+            <View style={[styles.leaseRowIcon, { backgroundColor: isDark ? '#312E81' : '#E0E7FF' }]}>
+              <MaterialCommunityIcons name="file-sign" size={20} color={isDark ? '#818CF8' : '#4F46E5'} />
+            </View>
+            <View style={styles.flex}>
+              <ThemedText style={[styles.leaseRowTitle, { color: textPrimaryColor }]}>Your lease</ThemedText>
+              <ThemedText style={[styles.leaseRowText, { color: textSecondaryColor }]}>
+                {leaseStatusText(app.leaseStatus)}
+              </ThemedText>
+            </View>
+            <ThemedText style={[styles.leaseRowAction, { color: textPrimaryColor }]}>Open</ThemedText>
+            <MaterialCommunityIcons name="chevron-right" size={20} color={textSecondaryColor} />
+          </TouchableOpacity>
+        )}
+
+        <View style={styles.buttonRow}>
+          <TouchableOpacity
+            style={[styles.primaryButton, styles.flex, { backgroundColor: primaryColor }]}
+            onPress={() => router.push((needsSignature ? leaseRoute : '/tenant-lease-status') as any)}
+            accessibilityRole="button">
+            <MaterialCommunityIcons
+              name={needsSignature ? 'draw-pen' : 'file-search-outline'}
+              size={18}
+              color={onPrimaryColor}
+            />
+            <ThemedText style={[styles.primaryButtonText, { color: onPrimaryColor }]}>
+              {needsSignature ? 'Review lease' : 'View application'}
+            </ThemedText>
+          </TouchableOpacity>
+          {canMessage && (
+            <TouchableOpacity
+              style={[styles.iconSquare, { borderColor }]}
+              onPress={() => router.push('/tenant-start-chat')}
+              accessibilityRole="button"
+              accessibilityLabel="Message landlord or property manager">
+              <MaterialCommunityIcons name="message-text-outline" size={22} color={textPrimaryColor} />
+            </TouchableOpacity>
+          )}
+        </View>
+      </View>
+    );
+  };
+
+  const renderInviteCard = (invite: PendingInvite) => (
+    <View key={invite.id} style={[styles.card, { backgroundColor: cardBgColor }]}>
+      <View style={styles.appHeader}>
+        <View style={[styles.appIcon, { backgroundColor: isDark ? '#1E3A5F' : '#DBEAFE' }]}>
+          <MaterialCommunityIcons name="email-open-outline" size={24} color={isDark ? '#60A5FA' : '#2563EB'} />
+        </View>
+        <View style={styles.flex}>
+          <ThemedText style={[styles.cardEyebrow, { color: textSecondaryColor }]}>{"YOU'RE INVITED TO APPLY"}</ThemedText>
+          <ThemedText numberOfLines={2} style={[styles.inviteAddress, { color: textPrimaryColor }]}>
+            {invite.propertyAddress}
+          </ThemedText>
+        </View>
+      </View>
+      <TouchableOpacity
+        style={[styles.primaryButton, { backgroundColor: primaryColor }]}
+        onPress={() => openInvite(invite)}
+        accessibilityRole="button"
+        accessibilityLabel={`Start application for ${invite.propertyAddress}`}>
+        <MaterialCommunityIcons name="file-document-edit-outline" size={18} color={onPrimaryColor} />
+        <ThemedText style={[styles.primaryButtonText, { color: onPrimaryColor }]}>Start application</ThemedText>
+      </TouchableOpacity>
+    </View>
+  );
+
+  const renderLeaseBanner = () => (
+    <TouchableOpacity
+      style={[styles.banner, { backgroundColor: warnBg, borderColor: warnBorder }]}
+      onPress={() =>
+        router.push(
+          (pendingLeases.length === 1 ? `/tenant-lease-detail?id=${pendingLeases[0].id}` : '/tenant-leases') as any
+        )
+      }
+      accessibilityRole="button"
+      accessibilityLabel="Lease signature required. Review and sign.">
+      <View style={[styles.bannerIcon, { backgroundColor: isDark ? 'rgba(251,191,36,0.15)' : 'rgba(245,158,11,0.18)' }]}>
+        <MaterialCommunityIcons name="file-document-edit-outline" size={22} color={isDark ? '#FCD34D' : '#D97706'} />
+      </View>
+      <View style={styles.flex}>
+        <ThemedText style={[styles.bannerTitle, { color: warnText }]}>Lease signature required</ThemedText>
+        <ThemedText style={[styles.bannerText, { color: warnText }]}>
+          {pendingLeases.length} agreement{pendingLeases.length > 1 ? 's' : ''} waiting for you
+        </ThemedText>
+      </View>
+      <MaterialCommunityIcons name="chevron-right" size={22} color={warnText} />
+    </TouchableOpacity>
+  );
+
+  const renderQuickActions = () => (
+    <>
+      <SectionTitle title="Quick actions" />
+      <View style={styles.actionsGrid}>
+        {QUICK_ACTIONS.map((action) =>
+          action.wide ? (
+            <TouchableOpacity
+              key={action.id}
+              style={[styles.actionTile, styles.actionTileWide, { backgroundColor: cardBgColor }]}
+              onPress={() => router.push(action.route as any)}
+              accessibilityRole="button"
+              accessibilityLabel={action.subtitle ? `${action.label}, ${action.subtitle}` : action.label}>
+              <View style={[styles.actionIcon, { backgroundColor: subtleBg }]}>
+                <MaterialCommunityIcons name={action.icon} size={22} color={textPrimaryColor} />
+              </View>
+              <View style={styles.actionWideText}>
+                <ThemedText style={[styles.actionLabel, { color: textPrimaryColor }]}>{action.label}</ThemedText>
+                {!!action.subtitle && (
+                  <ThemedText style={[styles.actionSubtitle, { color: textSecondaryColor }]} numberOfLines={1}>
+                    {action.subtitle}
+                  </ThemedText>
+                )}
+              </View>
+              <MaterialCommunityIcons name="chevron-right" size={22} color={textSecondaryColor} />
+            </TouchableOpacity>
+          ) : (
+            <TouchableOpacity
+              key={action.id}
+              style={[styles.actionTile, { backgroundColor: cardBgColor }]}
+              onPress={() => router.push(action.route as any)}
+              accessibilityRole="button">
+              <View style={[styles.actionIcon, { backgroundColor: subtleBg }]}>
+                <MaterialCommunityIcons name={action.icon} size={22} color={textPrimaryColor} />
+              </View>
+              <ThemedText style={[styles.actionLabel, { color: textPrimaryColor }]}>{action.label}</ThemedText>
+            </TouchableOpacity>
+          )
+        )}
+      </View>
+    </>
+  );
+
+  const renderCoTenants = () => (
+    <>
+      <SectionTitle title={`Living with you (${coTenants.length})`} />
+      <View style={[styles.card, styles.listCard, { backgroundColor: cardBgColor }]}>
+        {coTenants.map((coTenant, index) => (
+          <View
+            key={coTenant.id}
+            style={[
+              styles.personRow,
+              index > 0 && { borderTopColor: borderColor, borderTopWidth: StyleSheet.hairlineWidth },
+            ]}>
+            <View style={[styles.personAvatar, { backgroundColor: subtleBg }]}>
+              <ThemedText style={[styles.personAvatarText, { color: textPrimaryColor }]}>
+                {initials(coTenant.full_name)}
+              </ThemedText>
+            </View>
+            <View style={styles.flex}>
+              <ThemedText style={[styles.personName, { color: textPrimaryColor }]}>{coTenant.full_name}</ThemedText>
+              {!!(coTenant.email || coTenant.phone) && (
+                <ThemedText numberOfLines={1} style={[styles.personContact, { color: textSecondaryColor }]}>
+                  {[coTenant.email, coTenant.phone].filter(Boolean).join(' · ')}
+                </ThemedText>
+              )}
+            </View>
+          </View>
+        ))}
+      </View>
+    </>
+  );
+
+  const renderApplicantEmpty = () => (
+    <View style={[styles.card, styles.emptyCard, { backgroundColor: cardBgColor }]}>
+      <View style={[styles.appIcon, { backgroundColor: subtleBg }]}>
+        <MaterialCommunityIcons name="home-search-outline" size={26} color={textSecondaryColor} />
+      </View>
+      <ThemedText style={[styles.emptyTitle, { color: textPrimaryColor }]}>No home yet</ThemedText>
+      <ThemedText style={[styles.emptyText, { color: textSecondaryColor }]}>
+        When a landlord invites you to apply, the invite will appear here. If you recently signed a lease, your home
+        will appear on your move-in date.
+      </ThemedText>
+    </View>
+  );
+
+  // ---------- Layout ----------
 
   return (
     <ThemedView style={[styles.container, { backgroundColor: bgColor }]}>
-      {/* Header */}
-      <View
-        style={[
-          styles.header,
-          {
-            backgroundColor: bgColor,
-            paddingTop: insets.top + 8,
-            paddingBottom: 12,
-          },
-        ]}>
-        <View style={styles.headerContent}>
-          <TouchableOpacity 
-            style={styles.userInfo}
-            onPress={() => router.push('/profile')}>
-            <View style={styles.profilePicture}>
-              <MaterialCommunityIcons name="account" size={24} color={primaryColor} />
-            </View>
-            <View>
-              <ThemedText style={[styles.greeting, { color: textPrimaryColor }]}>
-                Hello, {tenantInfo?.name?.split(' ')[0] || 'Tenant'}
-              </ThemedText>
-            </View>
-          </TouchableOpacity>
+      {renderHeader()}
+
+      {initialLoading ? (
+        <View style={styles.loading}>
+          <ActivityIndicator size="large" color={primaryColor} />
         </View>
-      </View>
-
-      <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
-        {/* Property / Applicant Card */}
-        <TouchableOpacity
-          style={[
-            styles.propertyCard,
-            {
-              backgroundColor: cardBgColor,
-              shadowColor: '#000',
-              shadowOffset: { width: 0, height: 2 },
-              shadowOpacity: isDark ? 0.2 : 0.05,
-              shadowRadius: 4,
-            },
-          ]}
-          onPress={() => router.push('/profile')}>
-          <View
-            style={[
-              styles.propertyImagePlaceholder,
-              { backgroundColor: `${primaryColor}30` },
-            ]}>
-            <MaterialCommunityIcons name="home" size={48} color={primaryColor} />
-          </View>
-          <View style={styles.propertyInfo}>
-            <ThemedText style={[styles.propertyLabel, { color: textSecondaryColor }]}>
-              {isApplicantOnly ? 'APPLICATION STATUS' : 'YOUR HOME'}
-            </ThemedText>
-            <ThemedText style={[styles.propertyAddress, { color: textPrimaryColor }]}>
-              {propertyInfo?.address || 'Invite accepted. Complete your rental application.'}
-            </ThemedText>
-            {propertyInfo?.unitName && (
-              <ThemedText style={[styles.propertyCity, { color: textSecondaryColor }]}>
-                Unit: {propertyInfo.unitName}
-              </ThemedText>
-            )}
-          </View>
-        </TouchableOpacity>
-
-        {/* Co-Tenants Card */}
-        {!isApplicantOnly && coTenants.length > 0 && (
-          <View
-            style={[
-              styles.coTenantsCard,
-              {
-                backgroundColor: cardBgColor,
-                shadowColor: '#000',
-                shadowOffset: { width: 0, height: 2 },
-                shadowOpacity: isDark ? 0.2 : 0.05,
-                shadowRadius: 4,
-              },
-            ]}>
-            <View style={styles.coTenantsHeader}>
-              <MaterialCommunityIcons name="account-group" size={20} color={primaryColor} />
-              <ThemedText style={[styles.coTenantsTitle, { color: textPrimaryColor }]}>
-                Co-Tenants ({coTenants.length})
-              </ThemedText>
-            </View>
-            <ThemedText style={[styles.coTenantsSubtitle, { color: textSecondaryColor }]}>
-              People living with you at this property
-            </ThemedText>
-            {coTenants.map((coTenant, index) => (
-              <View key={coTenant.id} style={[styles.coTenantItem, { borderTopColor: isDark ? '#26282C' : '#E5E5E7' }]}>
-                <View style={[styles.coTenantAvatar, { backgroundColor: `${primaryColor}20` }]}>
-                  <ThemedText style={[styles.coTenantAvatarText, { color: primaryColor }]}>
-                    {coTenant.full_name?.charAt(0).toUpperCase() || '?'}
-                  </ThemedText>
-                </View>
-                <View style={styles.coTenantInfo}>
-                  <ThemedText style={[styles.coTenantName, { color: textPrimaryColor }]}>
-                    {coTenant.full_name}
-                  </ThemedText>
-                  {coTenant.email && (
-                    <ThemedText style={[styles.coTenantContact, { color: textSecondaryColor }]}>
-                      {coTenant.email}
-                    </ThemedText>
-                  )}
-                  {coTenant.phone && (
-                    <ThemedText style={[styles.coTenantContact, { color: textSecondaryColor }]}>
-                      {coTenant.phone}
-                    </ThemedText>
-                  )}
-                </View>
-              </View>
-            ))}
-          </View>
-        )}
-
-        {/* Rent Status Card */}
-        {!isApplicantOnly && <View
-          style={[
-            styles.rentStatusCard,
-            {
-              backgroundColor: cardBgColor,
-              shadowColor: '#000',
-              shadowOffset: { width: 0, height: 2 },
-              shadowOpacity: isDark ? 0.2 : 0.05,
-              shadowRadius: 4,
-            },
-          ]}>
-          <View style={styles.rentStatusHeader}>
-            <ThemedText style={[styles.rentStatusLabel, { color: textSecondaryColor }]}>
-              RENT STATUS
-            </ThemedText>
-            <View style={styles.statusIndicator}>
-              <View style={[styles.statusDot, { backgroundColor: warningColor }]} />
-              <ThemedText style={[styles.statusText, { color: textPrimaryColor }]}>
-                Rent is Due Soon
-              </ThemedText>
-            </View>
-          </View>
-          <View style={styles.rentStatusContent}>
-            <ThemedText style={[styles.rentAmount, { color: textSecondaryColor }]}>
-              ${rentStatus?.amount?.toFixed(2) || '0.00'} {rentStatus?.dueDate || 'Monthly'}
-            </ThemedText>
-            <TouchableOpacity
-              style={[styles.payButton, { backgroundColor: primaryColor }]}
-              onPress={() => router.push('/dashboard')}>
-              <ThemedText style={[styles.payButtonText, { color: onPrimaryColor }]}>Pay Now</ThemedText>
-            </TouchableOpacity>
-          </View>
-        </View>}
-
-        {/* Start Application Button */}
-        {showStartApplicationButton && (
-          <TouchableOpacity
-            style={[styles.maintenanceButton, { backgroundColor: primaryColor, marginBottom: 12 }]}
-            onPress={handleStartApplicationPress}>
-            <View style={styles.maintenanceButtonIcon}>
-              <MaterialCommunityIcons name="file-document-outline" size={20} color={onPrimaryColor} />
-            </View>
-            <ThemedText style={[styles.maintenanceButtonText, { color: onPrimaryColor }]}>Start Application</ThemedText>
-          </TouchableOpacity>
-        )}
-
-        {isApplicantOnly && pendingInvites.length > 0 && (
-          <View style={[styles.inviteAddressCard, { backgroundColor: cardBgColor }]}> 
-            <ThemedText style={[styles.inviteAddressTitle, { color: textSecondaryColor }]}>APPLICATION ADDRESSES</ThemedText>
-            {pendingInvites.map((invite, index) => (
-              <ThemedText key={invite.id} style={[styles.inviteAddressText, { color: textPrimaryColor }]}>
-                {pendingInvites.length > 1 ? `${index + 1}. ` : ''}{invite.propertyAddress}
-              </ThemedText>
-            ))}
-          </View>
-        )}
-
-        {/* Pending Leases Card */}
-        {pendingLeases.length > 0 && (
-          <View style={[styles.welcomeCard, { backgroundColor: isDark ? '#451a03' : '#FEF3C7', borderColor: isDark ? '#b45309' : '#F59E0B', borderWidth: 1, marginTop: 16 }]}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 10 }}>
-              <View style={{ width: 40, height: 40, borderRadius: 20, backgroundColor: isDark ? 'rgba(251,191,36,0.15)' : 'rgba(245,158,11,0.15)', alignItems: 'center', justifyContent: 'center', marginRight: 12 }}>
-                <MaterialCommunityIcons name="file-document-edit-outline" size={22} color={isDark ? '#FCD34D' : '#D97706'} />
-              </View>
-              <View style={{ flex: 1 }}>
-                <ThemedText style={{ fontSize: 15, fontWeight: '700', color: isDark ? '#FDE68A' : '#92400E' }}>Lease Signature Required</ThemedText>
-                <ThemedText style={{ fontSize: 12, color: isDark ? '#FCD34D' : '#B45309', marginTop: 2 }}>
-                  {pendingLeases.length} agreement{pendingLeases.length > 1 ? 's' : ''} waiting
-                </ThemedText>
-              </View>
-            </View>
-            <ThemedText style={{ color: isDark ? '#FCD34D' : '#B45309', marginBottom: 16, lineHeight: 20, fontSize: 14 }}>
-              Please review and sign your lease agreement to proceed with your rental.
-            </ThemedText>
-            <TouchableOpacity
-              style={{ backgroundColor: '#F59E0B', paddingVertical: 13, borderRadius: 10, alignItems: 'center' }}
-              onPress={() => router.push('/tenant-leases')}
-            >
-              <ThemedText style={{ color: '#fff', fontWeight: '700', fontSize: 14 }}>Review & Sign Lease</ThemedText>
-            </TouchableOpacity>
-          </View>
-        )}
-
-        {/* Maintenance Request Button */}
-        {!isApplicantOnly && <TouchableOpacity
-          style={[styles.maintenanceButton, { backgroundColor: primaryColor }]}
-          onPress={() => router.push('/tenant-maintenance-request')}>
-          <View style={styles.maintenanceButtonIcon}>
-            <MaterialCommunityIcons name="wrench" size={20} color={onPrimaryColor} />
-          </View>
-          <ThemedText style={[styles.maintenanceButtonText, { color: onPrimaryColor }]}>Submit Maintenance Request</ThemedText>
-        </TouchableOpacity>}
-
-        {!isApplicantOnly && <TouchableOpacity
-          style={[styles.maintenanceButton, { backgroundColor: cardBgColor, borderWidth: 1, borderColor: primaryColor }]}
-          onPress={() => router.push('/tenant-maintenance-status')}>
-          <View style={[styles.maintenanceButtonIcon, { backgroundColor: primaryColor + '20' }]}>
-            <MaterialCommunityIcons name="clipboard-text" size={20} color={primaryColor} />
-          </View>
-          <ThemedText style={[styles.maintenanceButtonText, { color: primaryColor }]}>View My Requests</ThemedText>
-        </TouchableOpacity>}
-
-        {/* Quick Links */}
-        {!isApplicantOnly && <View>
-          <FlatList
-            data={quickLinks}
-            keyExtractor={(item) => item.id}
-            renderItem={renderQuickLink}
-            numColumns={4}
-            scrollEnabled={false}
-            columnWrapperStyle={styles.quickLinksRow}
-          />
-        </View>}
-
-        {/* Recent Activity Section */}
-        <View style={styles.announcementsSection}>
-          <View style={styles.notificationHeader}>
-            <ThemedText style={[styles.sectionTitle, { color: textPrimaryColor, marginBottom: 0 }]}>
-              Recent Activity
-            </ThemedText>
-            {announcements.length > 0 && (
-              <TouchableOpacity onPress={() => router.push('/notifications' as any)}>
-                <ThemedText style={[styles.viewAllText, { color: primaryColor }]}>View All</ThemedText>
-              </TouchableOpacity>
-            )}
-          </View>
-          {announcements.length === 0 ? (
-            <View style={[styles.announcementCard, { backgroundColor: cardBgColor, justifyContent: 'center' }]}>
-              <ThemedText style={{ color: textSecondaryColor, fontSize: 13, textAlign: 'center' }}>
-                No recent activity yet
-              </ThemedText>
-            </View>
+      ) : (
+        <ScrollView
+          contentContainerStyle={styles.scrollContent}
+          showsVerticalScrollIndicator={false}
+          refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={primaryColor} />}>
+          {isApplicantOnly ? (
+            <>
+              {application && renderApplicationCard(application)}
+              {!application && hasPendingLease && renderLeaseBanner()}
+              {actionableInvites.map(renderInviteCard)}
+              {!application && actionableInvites.length === 0 && !hasPendingLease && renderApplicantEmpty()}
+            </>
           ) : (
-            <FlatList
-              data={announcements}
-              keyExtractor={(item) => item.id}
-              renderItem={renderAnnouncement}
-              scrollEnabled={false}
-              ItemSeparatorComponent={() => <View style={{ height: 12 }} />}
-            />
+            <>
+              {renderHomeCard()}
+              {notices
+                .filter((n) => n.severity === 'critical')
+                .map((n) => <TenantNoticeBanner key={n.id} notice={n} onDismiss={handleDismissNotice} />)}
+              <RentDueBanner status={rentDue} onPress={() => router.push('/pay-rent' as any)} />
+              {notices
+                .filter((n) => n.severity === 'warning')
+                .map((n) => <TenantNoticeBanner key={n.id} notice={n} onDismiss={handleDismissNotice} />)}
+              {hasPendingLease && renderLeaseBanner()}
+              {renderQuickActions()}
+              {actionableInvites.length > 0 && (
+                <>
+                  <SectionTitle title="New invitations" />
+                  {actionableInvites.map(renderInviteCard)}
+                </>
+              )}
+              {coTenants.length > 0 && renderCoTenants()}
+            </>
           )}
-        </View>
 
-        {/* Bottom Padding */}
-        <View style={{ height: 20 }} />
-
-        {isApplicantOnly && (!propertyInfo && !pendingInvites.length && !pendingLeases.length) && (
-           <View style={[styles.welcomeCard, { backgroundColor: cardBgColor, borderColor: isDark ? '#26282C' : '#E5E5E7', borderWidth: 1, marginTop: 16 }]}>
-            <ThemedText type="subtitle" style={{ color: textPrimaryColor, marginBottom: 8 }}>Application Status</ThemedText>
-            <ThemedText style={{ color: textSecondaryColor, marginBottom: 16, lineHeight: 20 }}>
-              You are currently registered as an applicant. If you recently signed a lease, your move-in date is pending final landlord approval. Once approved, your active property view will open automatically on your move-in date.
-            </ThemedText>
-          </View>
-        )}
-      </ScrollView>
+        </ScrollView>
+      )}
     </ThemedView>
   );
 }
@@ -870,308 +953,469 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
   },
-  header: {
-    borderBottomWidth: 1,
-    borderBottomColor: 'rgba(0, 0, 0, 0.05)',
+  flex: {
+    flex: 1,
   },
-  headerContent: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
+  loading: {
+    flex: 1,
     alignItems: 'center',
+    justifyContent: 'center',
+  },
+  scrollContent: {
     paddingHorizontal: 16,
+    paddingTop: 8,
+    paddingBottom: 32,
+    gap: 12,
+  },
+
+  // Header
+  header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    paddingBottom: 12,
   },
   userInfo: {
+    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
   },
-  profilePicture: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    backgroundColor: '#f0f4ff',
+  avatar: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
+  },
+  avatarImage: {
+    width: 48,
+    height: 48,
+  },
+  avatarText: {
+    fontSize: 17,
+    fontWeight: '700',
+  },
+  greetingWrap: {
+    flex: 1,
+  },
+  greetingSmall: {
+    fontSize: 14,
+  },
+  greeting: {
+    fontSize: 22,
+    lineHeight: 28,
+    fontWeight: '700',
+  },
+  bellButton: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  greeting: {
+  bellBadge: {
+    position: 'absolute',
+    top: 4,
+    right: 2,
+    minWidth: 18,
+    height: 18,
+    borderRadius: 9,
+    paddingHorizontal: 4,
+    backgroundColor: '#EF4444',
+    borderWidth: 2,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  bellBadgeText: {
+    color: '#FFFFFF',
+    fontSize: 10,
+    fontWeight: '700',
+    lineHeight: 12,
+  },
+
+  // Sections
+  sectionHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 12,
+    paddingHorizontal: 4,
+  },
+  sectionTitle: {
     fontSize: 18,
     fontWeight: '700',
   },
-  notificationBadge: {
-    position: 'relative',
-  },
-  badge: {
-    position: 'absolute',
-    top: -4,
-    right: -4,
-    width: 10,
-    height: 10,
-    borderRadius: 5,
-  },
-  scrollContent: {
-    paddingHorizontal: 16,
-    paddingTop: 16,
-    paddingBottom: 20,
-  },
-  propertyCard: {
-    flexDirection: 'row',
-    borderRadius: 12,
-    marginBottom: 16,
-    overflow: 'hidden',
-    elevation: 3,
-  },
-  propertyImagePlaceholder: {
-    width: 120,
-    height: 100,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  propertyInfo: {
-    flex: 1,
-    paddingVertical: 12,
-    paddingHorizontal: 12,
-    justifyContent: 'center',
-  },
-  propertyLabel: {
-    fontSize: 12,
-    fontWeight: '500',
-    marginBottom: 4,
-  },
-  propertyAddress: {
-    fontSize: 16,
-    fontWeight: '700',
-    marginBottom: 4,
-  },
-  propertyCity: {
+  sectionAction: {
     fontSize: 14,
-    fontWeight: '400',
+    fontWeight: '600',
   },
-  rentStatusCard: {
-    borderRadius: 12,
+
+  // Cards
+  card: {
+    borderRadius: 18,
     padding: 16,
-    marginBottom: 16,
-    elevation: 3,
+    gap: 14,
   },
-  rentStatusHeader: {
-    marginBottom: 12,
+  listCard: {
+    paddingVertical: 4,
+    gap: 0,
   },
-  rentStatusLabel: {
+  cardEyebrow: {
     fontSize: 12,
-    fontWeight: '500',
-    marginBottom: 8,
+    fontWeight: '600',
+    letterSpacing: 0.6,
   },
-  statusIndicator: {
+
+  // Home card
+  homeCard: {
+    borderRadius: 22,
+    padding: 20,
+  },
+  homeTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 18,
+  },
+  homeIcon: {
+    width: 48,
+    height: 48,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  activePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+  },
+  activeDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+  },
+  activePillText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  homeLabel: {
+    fontSize: 12,
+    fontWeight: '600',
+    letterSpacing: 0.8,
+    marginBottom: 4,
+  },
+  homeStreet: {
+    fontSize: 22,
+    lineHeight: 28,
+    fontWeight: '700',
+  },
+  homeCity: {
+    fontSize: 14,
+    marginTop: 4,
+  },
+  homeFooter: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 18,
+    paddingTop: 16,
+    borderTopWidth: 1,
+  },
+  homeFooterLabel: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  homeRent: {
+    fontSize: 20,
+    fontWeight: '700',
+    marginTop: 2,
+  },
+  homeButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+    paddingLeft: 16,
+    paddingRight: 10,
+    minHeight: 40,
+    borderRadius: 20,
+  },
+  homeButtonText: {
+    fontSize: 14,
+    fontWeight: '700',
+  },
+
+  // Application / invite cards
+  appHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  appIcon: {
+    width: 48,
+    height: 48,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  appTitle: {
+    fontSize: 19,
+    lineHeight: 24,
+    fontWeight: '700',
+    marginTop: 2,
+  },
+  appDetail: {
+    fontSize: 14,
+    lineHeight: 20,
+  },
+  addressRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 12,
+  },
+  addressText: {
+    flex: 1,
+    fontSize: 14,
+    fontWeight: '500',
+  },
+  inviteAddress: {
+    fontSize: 16,
+    lineHeight: 22,
+    fontWeight: '700',
+    marginTop: 2,
+  },
+  steps: {
+    flexDirection: 'row',
+  },
+  step: {
+    flex: 1,
+    alignItems: 'center',
+    gap: 6,
+  },
+  stepTrack: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'stretch',
+  },
+  stepLine: {
+    flex: 1,
+    height: 2,
+  },
+  stepDot: {
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    borderWidth: 2,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  stepLabel: {
+    fontSize: 11,
+  },
+  buttonRow: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  leaseRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    padding: 12,
+    borderRadius: 14,
+    borderWidth: 1,
+  },
+  leaseRowIcon: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  leaseRowTitle: {
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  leaseRowText: {
+    fontSize: 13,
+    marginTop: 1,
+  },
+  leaseRowAction: {
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  primaryButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    minHeight: 48,
+    borderRadius: 14,
+    paddingHorizontal: 16,
+  },
+  primaryButtonText: {
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  iconSquare: {
+    width: 48,
+    height: 48,
+    borderRadius: 14,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+
+  // Lease banner
+  banner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    padding: 14,
+    borderRadius: 16,
+    borderWidth: 1,
+  },
+  bannerIcon: {
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  bannerTitle: {
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  bannerText: {
+    fontSize: 13,
+    marginTop: 2,
+  },
+
+  // Quick actions
+  actionsGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10,
+  },
+  actionTile: {
+    width: '48.5%',
+    flexGrow: 1,
+    borderRadius: 16,
+    padding: 14,
+    gap: 10,
+    minHeight: 96,
+  },
+  actionIcon: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  actionLabel: {
+    fontSize: 15,
+    fontWeight: '600',
+  },
+  actionTileWide: {
+    width: '100%',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    minHeight: 72,
+  },
+  actionWideText: {
+    flex: 1,
+    minWidth: 0,
+  },
+  actionSubtitle: {
+    fontSize: 13,
+    marginTop: 2,
+  },
+
+  // People
+  personRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingVertical: 12,
+  },
+  personAvatar: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  personAvatarText: {
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  personName: {
+    fontSize: 15,
+    fontWeight: '600',
+  },
+  personContact: {
+    fontSize: 13,
+    marginTop: 1,
+  },
+
+  // Activity
+  activityRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingVertical: 12,
+  },
+  activityIcon: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  activityTop: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
   },
-  statusDot: {
+  activityTitle: {
+    flex: 1,
+    fontSize: 15,
+  },
+  activityTime: {
+    fontSize: 12,
+  },
+  activityText: {
+    fontSize: 13,
+    lineHeight: 18,
+    marginTop: 2,
+  },
+  unreadDot: {
     width: 8,
     height: 8,
     borderRadius: 4,
   },
-  statusText: {
-    fontSize: 16,
-    fontWeight: '700',
-  },
-  rentStatusContent: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
+
+  // Empty
+  emptyCard: {
     alignItems: 'center',
-  },
-  rentAmount: {
-    fontSize: 14,
-    fontWeight: '400',
-    flexShrink: 1,
-    marginRight: 12,
-  },
-  payButton: {
-    paddingVertical: 8,
-    paddingHorizontal: 16,
-    borderRadius: 8,
-  },
-  payButtonText: {
-    color: '#ffffff',
-    fontSize: 12,
-    fontWeight: '600',
-  },
-  maintenanceButton: {
-    flexDirection: 'row',
-    paddingVertical: 12,
-    paddingHorizontal: 16,
-    borderRadius: 12,
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 12,
-    marginBottom: 24,
-  },
-  maintenanceButtonIcon: {
-    width: 24,
-    height: 24,
-    borderRadius: 12,
-    backgroundColor: 'rgba(255, 255, 255, 0.2)',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  maintenanceButtonText: {
-    fontSize: 14,
-    fontWeight: '700',
-    flexShrink: 1,
-    textAlign: 'center',
-  },
-  inviteAddressCard: {
-    borderRadius: 12,
-    paddingVertical: 10,
-    paddingHorizontal: 12,
-    marginBottom: 16,
-  },
-  inviteAddressTitle: {
-    fontSize: 11,
-    fontWeight: '600',
-    marginBottom: 6,
-    letterSpacing: 0.5,
-  },
-  inviteAddressText: {
-    fontSize: 13,
-    fontWeight: '500',
-    lineHeight: 18,
-    marginBottom: 4,
-  },
-  quickLinksRow: {
-    gap: 12,
-    marginBottom: 24,
-  },
-  quickLinkCard: {
-    flex: 1,
-    aspectRatio: 1,
-    borderRadius: 12,
-    alignItems: 'center',
-    justifyContent: 'center',
+    paddingVertical: 24,
     gap: 8,
-    padding: 8,
   },
-  quickLinkIconContainer: {
-    width: 48,
-    height: 48,
-    borderRadius: 12,
-    alignItems: 'center',
-    justifyContent: 'center',
+  emptyTitle: {
+    fontSize: 17,
+    fontWeight: '700',
   },
-  quickLinkLabel: {
-    fontSize: 10,
-    fontWeight: '600',
+  emptyText: {
+    fontSize: 14,
+    lineHeight: 20,
     textAlign: 'center',
-  },
-  announcementsSection: {
-    marginBottom: 24,
-  },
-  sectionTitle: {
-    fontSize: 20,
-    fontWeight: '700',
-    marginBottom: 12,
-  },
-  notificationHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 12,
-  },
-  viewAllText: {
-    fontSize: 14,
-    fontWeight: '600',
-  },
-  unreadBadge: {
-    width: 10,
-    height: 10,
-    borderRadius: 5,
-    marginLeft: 8,
-  },
-  announcementCard: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    borderRadius: 10,
-    padding: 10,
-    gap: 10,
-    elevation: 2,
-  },
-  announcementIconContainer: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  announcementContent: {
-    flex: 1,
-  },
-  announcementTitle: {
-    fontSize: 13,
-    fontWeight: '700',
-    marginBottom: 2,
-  },
-  announcementDescription: {
-    fontSize: 11,
-    fontWeight: '400',
-    marginBottom: 2,
-    lineHeight: 14,
-  },
-  announcementDate: {
-    fontSize: 10,
-    fontWeight: '400',
-  },
-  coTenantsCard: {
-    borderRadius: 12,
-    padding: 16,
-    marginBottom: 16,
-    elevation: 3,
-  },
-  coTenantsHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    marginBottom: 4,
-  },
-  coTenantsTitle: {
-    fontSize: 16,
-    fontWeight: '700',
-  },
-  coTenantsSubtitle: {
-    fontSize: 12,
-    marginBottom: 12,
-  },
-  coTenantItem: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingTop: 12,
-    borderTopWidth: 1,
-    gap: 12,
-  },
-  coTenantAvatar: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  coTenantAvatarText: {
-    fontSize: 18,
-    fontWeight: '700',
-  },
-  coTenantInfo: {
-    flex: 1,
-  },
-  coTenantName: {
-    fontSize: 14,
-    fontWeight: '600',
-    marginBottom: 2,
-  },
-  coTenantContact: {
-    fontSize: 12,
-    marginBottom: 1,
-  },
-  welcomeCard: {
-    borderRadius: 12,
-    padding: 16,
-    marginBottom: 16,
   },
 });

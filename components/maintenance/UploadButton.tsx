@@ -3,6 +3,8 @@ import { StyleSheet, TouchableOpacity, Text, View, Alert } from 'react-native';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import * as DocumentPicker from 'expo-document-picker';
 
+import { useAppTheme } from '@/hooks/use-app-theme';
+
 export interface UploadedFile {
   uri: string;
   name: string;
@@ -17,6 +19,7 @@ interface UploadButtonProps {
 }
 
 export function UploadButton({ label = 'Add Photos/Video', onUpload, maxSizeBytes = 1024 * 1024 }: UploadButtonProps) {
+  const t = useAppTheme();
   const handlePick = async () => {
     const result = await DocumentPicker.getDocumentAsync({
       copyToCacheDirectory: true,
@@ -39,11 +42,15 @@ export function UploadButton({ label = 'Add Photos/Video', onUpload, maxSizeByte
   };
 
   return (
-    <TouchableOpacity style={styles.button} onPress={handlePick}>
-      <MaterialCommunityIcons name="plus-circle-outline" size={22} color="#2563eb" />
+    <TouchableOpacity
+      style={[styles.button, { borderColor: t.border, backgroundColor: t.subtle }]}
+      onPress={handlePick}
+      accessibilityRole="button"
+      accessibilityLabel={label}>
+      <MaterialCommunityIcons name="plus-circle-outline" size={22} color={t.text} />
       <View>
-        <Text style={styles.label}>{label}</Text>
-        <Text style={styles.hint}>Max 1MB each</Text>
+        <Text style={[styles.label, { color: t.text }]}>{label}</Text>
+        <Text style={[styles.hint, { color: t.textSecondary }]}>Max 1MB each</Text>
       </View>
     </TouchableOpacity>
   );
@@ -53,22 +60,18 @@ const styles = StyleSheet.create({
   button: {
     borderWidth: 1,
     borderStyle: 'dashed',
-    borderColor: '#cbd5f5',
     borderRadius: 14,
     padding: 14,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
-    backgroundColor: '#f8fafc',
   },
   label: {
     fontSize: 15,
     fontWeight: '600',
-    color: '#1d4ed8',
   },
   hint: {
     fontSize: 12,
-    color: '#6b7280',
   },
 });
 

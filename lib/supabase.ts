@@ -521,6 +521,132 @@ export interface DbSubUnit {
 }
 
 // Fetch all properties for the current user
+/**
+ * Properties this user manages as a property manager (active property_collaborators rows).
+ * Always empty for landlords, so adding it to their queries changes nothing for them.
+ */
+export async function fetchManagedPropertyIds(userId: string): Promise<string[]> {
+  try {
+    const { data, error } = await supabase
+      .from('property_collaborators')
+      .select('property_id')
+      .eq('manager_id', userId)
+      .eq('status', 'active');
+    if (error) {
+      console.warn('fetchManagedPropertyIds:', error.message);
+      return [];
+    }
+    return [...new Set((data || []).map((r: { property_id: string }) => r.property_id))];
+  } catch (error) {
+    console.warn('fetchManagedPropertyIds:', error);
+    return [];
+  }
+}
+
+/**
+ * Dashboard scope (see lib/dashboardScope): for a property manager, the ids of every property
+ * they own or manage. Null for anyone who manages nothing (landlords), meaning "your own rows,
+ * as before".
+ */
+export async function fetchManagerScopePropertyIds(userId: string): Promise<string[] | null> {
+  const managedIds = await fetchManagedPropertyIds(userId);
+  if (managedIds.length === 0) return null;
+  try {
+    const { data, error } = await supabase.from('properties').select('id').eq('user_id', userId);
+    const owned = error ? [] : (data || []).map((p: { id: string }) => p.id);
+    return [...new Set([...owned, ...managedIds])];
+  } catch {
+    return managedIds;
+  }
+}
+
+/**
+ * Copies an alert the landlord just got to the property's active managers: the same in-app
+ * notification and push. `skip` lists people already notified (the landlord, the sender).
+ * Managers are looked up with get_property_manager_ids, which only answers the property's
+ * owner, managers, tenants and applicants. Never throws: an alert must not break the action
+ * that sent it.
+ */
+export async function notifyPropertyManagers(params: {
+  propertyId: string | null | undefined;
+  skip: (string | null | undefined)[];
+  type: string;
+  title: string;
+  message: string;
+  data: Record<string, unknown>;
+  push: { title: string; body: string; data: Record<string, unknown> };
+}): Promise<void> {
+  if (!params.propertyId) return;
+  try {
+    const { data, error } = await supabase.rpc('get_property_manager_ids', { p_property_id: params.propertyId });
+    if (error) {
+      // PGRST202: the migration that adds the function hasn't been run yet.
+      if (error.code !== 'PGRST202') console.warn('notifyPropertyManagers:', error.message);
+      return;
+    }
+    const skip = new Set(params.skip.filter(Boolean));
+    const managerIds = [...new Set(((data || []) as { manager_id: string }[]).map((r) => r.manager_id))].filter(
+      (id) => id && !skip.has(id),
+    );
+    if (managerIds.length === 0) return;
+
+    const now = new Date().toISOString();
+    const { error: insertError } = await supabase.from('notifications').insert(
+      managerIds.map((id) => ({
+        user_id: id,
+        type: params.type,
+        title: params.title,
+        message: params.message,
+        data: params.data,
+        created_at: now,
+      })),
+    );
+    if (insertError) console.warn('notifyPropertyManagers insert:', insertError.message);
+    await Promise.all(managerIds.map((id) => triggerPushNotification({ userId: id, ...params.push })));
+  } catch (error) {
+    console.warn('notifyPropertyManagers:', error);
+  }
+}
+
+/**
+ * Who a new lease or transaction on this property should belong to. When the user manages
+ * the property for its landlord, that's the landlord, so the record appears on the
+ * landlord's screens as if they'd added it. In every other case it's the user, unchanged.
+ */
+export async function resolvePropertyOwnerId(
+  propertyId: string | null | undefined,
+  userId: string,
+): Promise<string> {
+  if (!propertyId || !userId) return userId;
+  const managedIds = await fetchManagedPropertyIds(userId);
+  if (!managedIds.includes(propertyId)) return userId;
+  try {
+    const { data, error } = await supabase
+      .from('properties')
+      .select('user_id')
+      .eq('id', propertyId)
+      .maybeSingle();
+    if (error || !data?.user_id) return userId;
+    return data.user_id as string;
+  } catch {
+    return userId;
+  }
+}
+
+/** Adds the rows from managed properties that aren't already in `owned`, newest first. */
+function mergeManagedRows<T extends { id: string }>(
+  owned: T[],
+  managed: T[] | null | undefined,
+  sortKey: keyof T,
+): T[] {
+  const seen = new Set(owned.map((r) => r.id));
+  const extra = (managed || []).filter((r) => !seen.has(r.id));
+  if (extra.length === 0) return owned;
+  return [...owned, ...extra].sort((a, b) =>
+    String(b[sortKey] ?? '').localeCompare(String(a[sortKey] ?? '')),
+  );
+}
+
 export async function fetchProperties(userId: string): Promise<DbProperty[]> {
   try {
     const { data, error } = await supabase
@@ -538,7 +664,24 @@ export async function fetchProperties(userId: string): Promise<DbProperty[]> {
       return [];
     }
 
-    return data || [];
+    const owned: DbProperty[] = data || [];
+
+    // Property managers: add the properties they manage (none for landlords).
+    const managedIds = (await fetchManagedPropertyIds(userId)).filter(
+      (id) => !owned.some((p) => p.id === id),
+    );
+    if (managedIds.length === 0) return owned;
+
+    const { data: managed, error: managedError } = await supabase
+      .from('properties')
+      .select('*')
+      .in('id', managedIds)
+      .order('created_at', { ascending: false });
+    if (managedError) {
+      console.error('Error fetching managed properties:', managedError);
+      return owned;
+    }
+    return [...owned, ...(managed || [])];
   } catch (error) {
     console.error('Error fetching properties:', error);
     return [];
@@ -902,9 +1045,13 @@ export async function fetchTenants(userId: string): Promise<DbTenant[]> {
     }
 
     let tenantsFromLinks: DbTenant[] = [];
-    
-    if (properties && properties.length > 0) {
-      const propertyIds = properties.map(p => p.id);
+
+    // Property managers: include the properties they manage (none for landlords).
+    const managedIds = await fetchManagedPropertyIds(userId);
+    const ownedAndManagedIds = [...new Set([...(properties || []).map(p => p.id), ...managedIds])];
+
+    if (ownedAndManagedIds.length > 0) {
+      const propertyIds = ownedAndManagedIds;
       console.log(`📋 Found ${propertyIds.length} properties for landlord:`, propertyIds);
 
       // Convert property IDs to string for comparison (tenant_property_links.property_id is often TEXT)
@@ -1047,13 +1194,14 @@ export async function fetchApprovedApplicants(userId: string) {
       return [];
     }
 
-    // Filter to only this landlord's properties
+    // Filter to only this landlord's properties (plus, for a property manager, the ones they manage)
     const { data: properties } = await supabase
       .from('properties')
       .select('id')
       .eq('user_id', userId);
 
-    const propertyIds = properties?.map(p => p.id) || [];
+    const managedIds = await fetchManagedPropertyIds(userId);
+    const propertyIds = [...(properties?.map(p => p.id) || []), ...managedIds];
     const filtered = (data || []).filter(app => propertyIds.includes(app.property_id));
 
     return filtered;
@@ -1641,7 +1789,7 @@ export async function inviteTenantToProperty(params: {
   expiresInHours?: number;
   autoActivate?: boolean; // Set to true to immediately activate the tenant (for approved applicants)
   rentAmount?: number; // Monthly rent amount
-}): Promise<{ inviteId?: string; token?: string; notificationQueued?: boolean; emailQueued?: boolean; error?: string } | null> {
+}): Promise<{ inviteId?: string; token?: string; notificationQueued?: boolean; emailQueued?: boolean; inviteFlow?: 'applicant' | 'tenant'; error?: string } | null> {
   try {
     const accessToken = await getFreshAccessToken();
 
@@ -1687,6 +1835,7 @@ export async function inviteTenantToProperty(params: {
       token: data?.token,
       notificationQueued: data?.notificationQueued,
       emailQueued: data?.emailQueued,
+      inviteFlow: data?.inviteFlow,
     };
   } catch (error) {
     console.error('Error inviting tenant:', error);
@@ -1874,7 +2023,21 @@ export async function fetchTransactions(userId: string): Promise<DbTransaction[]
       return [];
     }
 
-    return data || [];
+    const owned: DbTransaction[] = data || [];
+
+    // Property managers: add transactions on the properties they manage (none for landlords).
+    const managedIds = await fetchManagedPropertyIds(userId);
+    if (managedIds.length === 0) return owned;
+    const { data: managed, error: managedError } = await supabase
+      .from('transactions')
+      .select('*')
+      .in('property_id', managedIds)
+      .order('date', { ascending: false });
+    if (managedError) {
+      console.warn('Error fetching managed transactions:', managedError.message);
+      return owned;
+    }
+    return mergeManagedRows(owned, managed, 'date');
   } catch (error) {
     console.error('Error fetching transactions:', error);
     return [];
@@ -1911,7 +2074,8 @@ export async function createTransaction(transaction: Omit<DbTransaction, 'id' | 
   try {
     // Only include subunit_id if it's provided and not empty
     const dataToInsert: any = {
-      user_id: transaction.user_id,
+      // A manager's entry on a managed property belongs to the landlord.
+      user_id: await resolvePropertyOwnerId(transaction.property_id, transaction.user_id),
       type: transaction.type,
       category: transaction.category,
       amount: transaction.amount,
@@ -2145,7 +2309,18 @@ export async function getTransactionAggregates(
       return { totalIncome: 0, totalExpense: 0, chartData: [] };
     }
 
-    const transactions = data || [];
+    let transactions: DbTransaction[] = data || [];
+
+    // Property managers: include their managed properties (none for landlords).
+    const managedIds = await fetchManagedPropertyIds(userId);
+    if (managedIds.length > 0) {
+      let managedQuery = supabase.from('transactions').select('*').in('property_id', managedIds);
+      if (startDate) managedQuery = managedQuery.gte('date', startDate);
+      if (endDate) managedQuery = managedQuery.lte('date', endDate);
+      const { data: managed, error: managedError } = await managedQuery;
+      if (managedError) console.warn('Error fetching managed transactions:', managedError.message);
+      else transactions = mergeManagedRows(transactions, managed, 'date');
+    }
 
     // Calculate totals (only from paid transactions)
     const paidTransactions = transactions.filter(t => t.status === 'paid');
@@ -2652,6 +2827,7 @@ export interface DbLease {
   user_id: string; // Landlord/PM who created
   property_id: string;
   unit_id?: string; // Optional - for multi-unit properties
+  sub_unit_id?: string; // Optional - the room (sub-unit) this lease is for
   tenant_id?: string; // Tenant assigned to this lease
   application_id?: string; // Link to application if created from approved application
   
@@ -2673,6 +2849,11 @@ export interface DbLease {
   rejection_reason?: string;
   rejected_at?: string;
   rejected_by?: string;
+
+  // Early end (see endLeaseEarly). termination_date set + status still active = scheduled end.
+  termination_date?: string | null;
+  termination_reason?: string | null;
+  terminated_at?: string | null;
 
   // Dates
   effective_date?: string;
@@ -2791,7 +2972,21 @@ export async function fetchLeases(userId: string): Promise<DbLease[]> {
       return [];
     }
 
-    return data || [];
+    const owned: DbLease[] = data || [];
+
+    // Property managers: add leases on the properties they manage (none for landlords).
+    const managedIds = await fetchManagedPropertyIds(userId);
+    if (managedIds.length === 0) return owned;
+    const { data: managed, error: managedError } = await supabase
+      .from('leases')
+      .select('*')
+      .in('property_id', managedIds)
+      .order('created_at', { ascending: false });
+    if (managedError) {
+      console.warn('Error fetching managed leases:', managedError.message);
+      return owned;
+    }
+    return mergeManagedRows(owned, managed, 'created_at');
   } catch (error) {
     console.error('Error fetching leases:', error);
     return [];
@@ -3011,17 +3206,36 @@ export async function fetchLeaseById(leaseId: string): Promise<DbLease | null> {
 }
 
 // Create a new lease (draft)
+/** True when PostgREST/Postgres rejected a write because a column doesn't exist (yet). */
+function isMissingColumnError(error: any, column: string): boolean {
+  if (!error) return false;
+  const msg = `${error.message || ''} ${error.details || ''}`;
+  return (error.code === 'PGRST204' || error.code === '42703') && msg.includes(column);
+}
+
 export async function createLease(lease: Omit<DbLease, 'id' | 'created_at' | 'updated_at'>): Promise<DbLease | null> {
   try {
-    const { data, error } = await supabase
-      .from('leases')
-      .insert({
-        ...lease,
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      })
-      .select()
-      .single();
+    const insertLease = (row: Record<string, any>) =>
+      supabase
+        .from('leases')
+        .insert({
+          ...row,
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        })
+        .select()
+        .single();
+
+    // A manager's lease on a managed property belongs to the landlord.
+    const ownerId = await resolvePropertyOwnerId(lease.property_id, lease.user_id);
+    const row = ownerId === lease.user_id ? lease : { ...lease, user_id: ownerId };
+
+    let { data, error } = await insertLease(row);
+    // Safety net: if the leases.sub_unit_id migration hasn't been applied, save without it.
+    if (error && 'sub_unit_id' in row && isMissingColumnError(error, 'sub_unit_id')) {
+      const { sub_unit_id: _omit, ...rest } = row;
+      ({ data, error } = await insertLease(rest));
+    }
 
     if (error) {
       console.error('Error creating lease:', error);
@@ -3065,9 +3279,15 @@ export async function convertApplicantToTenant(params: {
     // 0.5. Idempotent: lease already linked to a tenant row
     const { data: existingLease, error: leaseCheckError } = await supabase
       .from('leases')
-      .select('tenant_id')
+      .select('tenant_id, form_data, expiry_date')
       .eq('id', params.leaseId)
       .single();
+
+    // Rent comes from the lease unless the caller passed one; without this the tenant row
+    // has no rent_amount and tenant screens show "N/A".
+    const leaseBaseRent = Number((existingLease as any)?.form_data?.baseRent);
+    const rentAmount =
+      params.rentAmount ?? (Number.isFinite(leaseBaseRent) && leaseBaseRent > 0 ? leaseBaseRent : undefined);
     
     if (existingLease?.tenant_id) {
       const { data: existingTenant } = await supabase
@@ -3098,6 +3318,15 @@ export async function convertApplicantToTenant(params: {
       email: application.applicant_email,
       name: application.applicant_name,
     });
+
+    // Unit/room the tenancy is for. Callers pass the lease's unit; the room lives on the
+    // application, so fall back to it (only when it's the same unit, or no unit was given).
+    const resolvedUnitId: string | undefined = params.unitId || application.unit_id || undefined;
+    const resolvedSubUnitId: string | undefined =
+      params.subUnitId ||
+      (application.sub_unit_id && (!params.unitId || params.unitId === application.unit_id)
+        ? application.sub_unit_id
+        : undefined);
 
     // 2. Resolve the applicant auth user id
     let userId = application.user_id || null;
@@ -3147,9 +3376,10 @@ export async function convertApplicantToTenant(params: {
       email: application.applicant_email,
       phone: application.applicant_phone || '',
       property_id: params.propertyId,
-      unit_id: params.unitId,
+      unit_id: resolvedUnitId,
       start_date: params.startDate,
-      rent_amount: params.rentAmount,
+      end_date: (existingLease as any)?.expiry_date || undefined,
+      rent_amount: rentAmount,
       status: shouldActivateNow ? 'active' : 'inactive',
     };
     console.log('📋 Tenant data to insert:', tenantData);
@@ -3213,7 +3443,9 @@ export async function convertApplicantToTenant(params: {
     const linkData = {
       tenant_id: tenant.id,
       property_id: params.propertyId,
-      unit_id: params.unitId,
+      unit_id: resolvedUnitId,
+      sub_unit_id: resolvedSubUnitId,
+      rent_amount: rentAmount,
       status: shouldActivateNow ? 'active' : 'pending_invite', // pending_invite so activateScheduledTenancyForUser() can promote it on the move-in date
       created_via: 'lease_creation',
       created_by_user_id: currentUser.id, // Use the current authenticated landlord's ID
@@ -3373,7 +3605,9 @@ export async function activateScheduledTenancyForUser(
   userId: string
 ): Promise<{ activated: boolean; tenantId?: string; propertyId?: string }> {
   try {
-    const today = new Date().toISOString().split('T')[0];
+    // Local calendar date (not UTC), so an Ontario evening doesn't count as the next day.
+    const nowLocal = new Date();
+    const today = `${nowLocal.getFullYear()}-${String(nowLocal.getMonth() + 1).padStart(2, '0')}-${String(nowLocal.getDate()).padStart(2, '0')}`;
 
     const { data: tenantRows, error: tenantError } = await supabase
       .from('tenants')
@@ -3442,6 +3676,17 @@ export async function activateScheduledTenancyForUser(
       })
       .eq('id', targetTenantId);
 
+    // Keep the lease in step with the tenancy (the nightly DB job does the same).
+    const { error: leaseActivateError } = await supabase
+      .from('leases')
+      .update({ status: 'active', updated_at: new Date().toISOString() })
+      .eq('tenant_id', targetTenantId)
+      .eq('property_id', targetLink.property_id)
+      .eq('status', 'signed_pending_move_in');
+    if (leaseActivateError) {
+      console.warn('Could not mark lease active on move-in:', leaseActivateError.message);
+    }
+
     return {
       activated: true,
       tenantId: targetTenantId,
@@ -3454,19 +3699,67 @@ export async function activateScheduledTenancyForUser(
 }
 
 // Update a lease
+/** Turn a Postgres/PostgREST error from the end-lease RPCs into a message for the landlord. */
+function endLeaseErrorMessage(error: any): string {
+  const msg = String(error?.message || '');
+  if (error?.code === 'PGRST202' || /function .*end_lease|cancel_lease_early_end/i.test(msg)) {
+    return 'Ending a lease early isn\'t set up on the server yet. Please run the latest database migration.';
+  }
+  return msg || 'Something went wrong. Please try again.';
+}
+
+/**
+ * End a lease early. `endDate` is YYYY-MM-DD. Today or earlier ends it now (tenant loses access,
+ * the property link closes); a future date schedules it and the server ends it on that date.
+ */
+export async function endLeaseEarly(params: {
+  leaseId: string;
+  endDate: string;
+  reason?: string;
+}): Promise<{ success: boolean; status?: 'ended' | 'scheduled'; error?: string }> {
+  const { data, error } = await supabase.rpc('end_lease_early', {
+    p_lease_id: params.leaseId,
+    p_end_date: params.endDate,
+    p_reason: params.reason?.trim() || null,
+  });
+  if (error) {
+    console.error('Error ending lease early:', error);
+    return { success: false, error: endLeaseErrorMessage(error) };
+  }
+  return { success: true, status: (data as any)?.status };
+}
+
+/** Cancel a scheduled early end (only while the lease is still active). */
+export async function cancelLeaseEarlyEnd(leaseId: string): Promise<{ success: boolean; error?: string }> {
+  const { error } = await supabase.rpc('cancel_lease_early_end', { p_lease_id: leaseId });
+  if (error) {
+    console.error('Error cancelling early lease end:', error);
+    return { success: false, error: endLeaseErrorMessage(error) };
+  }
+  return { success: true };
+}
+
 export async function updateLeaseInDb(leaseId: string, updates: Partial<DbLease>): Promise<DbLease | null> {
   try {
     console.log('🔄 Updating lease:', leaseId, 'with updates:', updates);
-    
-    const { data, error } = await supabase
-      .from('leases')
-      .update({
-        ...updates,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', leaseId)
-      .select()
-      .maybeSingle();
+
+    const runUpdate = (row: Record<string, any>) =>
+      supabase
+        .from('leases')
+        .update({
+          ...row,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', leaseId)
+        .select()
+        .maybeSingle();
+
+    let { data, error } = await runUpdate(updates);
+    // Safety net: if the leases.sub_unit_id migration hasn't been applied, save without it.
+    if (error && 'sub_unit_id' in updates && isMissingColumnError(error, 'sub_unit_id')) {
+      const { sub_unit_id: _omit, ...rest } = updates;
+      ({ data, error } = await runUpdate(rest));
+    }
 
     if (error) {
       console.error('Error updating lease:', error);
@@ -3609,6 +3902,27 @@ export async function requestArrivalDateChange(params: {
         type: 'arrival_date_change_request',
         leaseId: lease.id,
         propertyId: lease.property_id,
+      },
+    });
+
+    // And the property's managers.
+    await notifyPropertyManagers({
+      propertyId: lease.property_id,
+      skip: [lease.user_id, params.tenantUserId],
+      type: 'arrival_date_change_request',
+      title: 'Arrival date change requested',
+      message: `Tenant requested to change move-in date to ${params.requestedDate}.`,
+      data: {
+        leaseId: lease.id,
+        propertyId: lease.property_id,
+        requestedDate: params.requestedDate,
+        landlordDate: lease.effective_date || null,
+        tenantUserId: params.tenantUserId,
+      },
+      push: {
+        title: 'Move-in Date Change Requested',
+        body: `Tenant requested to change move-in date to ${params.requestedDate}.`,
+        data: { type: 'arrival_date_change_request', leaseId: lease.id, propertyId: lease.property_id },
       },
     });
 
@@ -4551,6 +4865,64 @@ export async function notifyLandlordLeaseCountersign(params: {
 }
 
 /**
+ * Tell the tenant/applicant that the landlord uploaded the final signed lease.
+ * Resolves the recipient from the lease's application (applicant) or tenant record.
+ * Non-blocking: failures are logged, never thrown.
+ */
+export async function notifyTenantLeaseFinalized(lease: Pick<DbLease, 'id' | 'application_id' | 'tenant_id' | 'effective_date'>): Promise<void> {
+  try {
+    let recipientUserId: string | null = null;
+
+    if (lease.application_id) {
+      const { data: app } = await supabase
+        .from('applications')
+        .select('user_id')
+        .eq('id', lease.application_id)
+        .maybeSingle();
+      recipientUserId = app?.user_id ?? null;
+    }
+    if (!recipientUserId && lease.tenant_id) {
+      const { data: tenant } = await supabase
+        .from('tenants')
+        .select('user_id')
+        .eq('id', lease.tenant_id)
+        .maybeSingle();
+      recipientUserId = tenant?.user_id ?? null;
+    }
+    if (!recipientUserId) return;
+
+    const title = 'Your lease is complete';
+    const body = lease.effective_date
+      ? `Your landlord uploaded the final signed lease. Move-in date: ${fmtDateShort(lease.effective_date)}.`
+      : 'Your landlord uploaded the final signed lease. You can view it in the app.';
+
+    const { error } = await supabase.from('notifications').insert({
+      user_id: recipientUserId,
+      type: 'lease_signed',
+      title,
+      message: body,
+      data: { leaseId: lease.id },
+      created_at: new Date().toISOString(),
+    });
+    if (error) console.error('⚠️ Could not create lease-complete notification:', error);
+
+    await triggerPushNotification({
+      userId: recipientUserId,
+      title,
+      body,
+      data: { type: 'lease_received', leaseId: lease.id },
+    });
+  } catch (e) {
+    console.error('⚠️ notifyTenantLeaseFinalized failed:', e);
+  }
+}
+
+function fmtDateShort(iso: string): string {
+  const d = new Date(`${iso.slice(0, 10)}T00:00:00`);
+  return isNaN(d.getTime()) ? iso : d.toLocaleDateString('en-CA', { year: 'numeric', month: 'short', day: 'numeric' });
+}
+
+/**
  * Tenant rejects a lease with a required reason.
  * Updates lease status to 'rejected', then notifies the landlord.
  */
@@ -4570,7 +4942,7 @@ export async function rejectLease(
         updated_at: new Date().toISOString(),
       })
       .eq('id', leaseId)
-      .select('id, user_id, form_data')
+      .select('id, user_id, property_id, form_data')
       .maybeSingle();
 
     if (updateError) {
@@ -4603,6 +4975,22 @@ export async function rejectLease(
         body: `${tenantLabel} rejected the lease. Reason: ${reason}`,
         data: { type: 'lease', leaseId: lease.id },
       });
+      // And the property's managers.
+      await notifyPropertyManagers({
+        propertyId: lease.property_id,
+        skip: [lease.user_id, tenantUserId],
+        type: 'lease_rejected',
+        title: 'Lease Rejected',
+        message: tenantNames.length
+          ? `${tenantNames[0]} rejected the lease. Reason: ${reason}`
+          : `The tenant rejected the lease. Reason: ${reason}`,
+        data: { leaseId: lease.id, rejectionReason: reason },
+        push: {
+          title: 'Lease Rejected',
+          body: `${tenantLabel} rejected the lease. Reason: ${reason}`,
+          data: { type: 'lease', leaseId: lease.id },
+        },
+      });
     } catch (_) {
       // Non-fatal — rejection already saved
     }
@@ -4611,6 +4999,14 @@ export async function rejectLease(
   } catch (e) {
     return { success: false, error: e instanceof Error ? e.message : 'Unknown error' };
   }
+}
+
+// Tell the shared unread-notification badge to recount. Lazy import avoids a circular
+// dependency (the store imports this file).
+function refreshUnreadNotificationBadge() {
+  import('@/store/unreadNotificationsStore')
+    .then((m) => m.useUnreadNotificationsStore.getState().refresh())
+    .catch(() => {});
 }
 
 // Mark a single notification as read
@@ -4626,6 +5022,7 @@ export async function markNotificationAsRead(notificationId: string) {
       return false;
     }
 
+    refreshUnreadNotificationBadge();
     return true;
   } catch (error) {
     console.error('Error marking notification as read:', error);
@@ -4647,6 +5044,7 @@ export async function markAllNotificationsAsRead(userId: string) {
       return false;
     }
 
+    refreshUnreadNotificationBadge();
     return true;
   } catch (error) {
     console.error('Error marking all notifications as read:', error);
@@ -4661,6 +5059,7 @@ export async function clearAllNotifications(userId: string) {
       .delete()
       .eq('user_id', userId);
     if (error) { console.error('Error clearing notifications:', error); return false; }
+    refreshUnreadNotificationBadge();
     return true;
   } catch (error) {
     console.error('Error clearing notifications:', error);
@@ -4675,6 +5074,7 @@ export async function deleteNotification(notificationId: string) {
       .delete()
       .eq('id', notificationId);
     if (error) { console.error('Error deleting notification:', error); return false; }
+    refreshUnreadNotificationBadge();
     return true;
   } catch (error) {
     console.error('Error deleting notification:', error);
@@ -4862,6 +5262,30 @@ async function fetchPendingInvitesFromNotifications(userId: string) {
 }
 
 // Submit application to database
+// Statuses that end an application, so the applicant may apply to the same property again.
+const CLOSED_APPLICATION_STATUSES = ['draft', 'rejected', 'withdrawn', 'cancelled'];
+
+/** The user's application for this property that is still in progress (or done), if any. */
+export async function findActiveApplicationForProperty(
+  userId: string,
+  propertyId: string
+): Promise<{ id: string; status: string } | null> {
+  const { data, error } = await supabase
+    .from('applications')
+    .select('id, status')
+    .eq('user_id', userId)
+    .eq('property_id', propertyId)
+    .not('status', 'in', `(${CLOSED_APPLICATION_STATUSES.join(',')})`)
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (error) {
+    console.error('Error checking existing application:', error);
+    return null;
+  }
+  return data;
+}
+
 export async function submitApplication(params: {
   userId: string;
   propertyId: string;
@@ -4886,6 +5310,18 @@ export async function submitApplication(params: {
       hasSubUnitId: !!params.subUnitId,
       inviteId: params.inviteId,
     });
+
+    // One live application per property: an invite notification can be tapped again after
+    // submitting, and the invite itself can't be marked used from the client.
+    const existing = await findActiveApplicationForProperty(params.userId, params.propertyId);
+    if (existing) {
+      return {
+        success: false,
+        alreadyApplied: true,
+        applicationId: existing.id,
+        error: 'You have already applied for this property.',
+      };
+    }
 
     // First, get the property to find the landlord
     const { data: property, error: propError } = await supabase
@@ -5031,6 +5467,27 @@ export async function submitApplication(params: {
       });
 
       console.log('✅ Notification sent to landlord:', landlordId);
+
+      // And the property's managers.
+      await notifyPropertyManagers({
+        propertyId: params.propertyId,
+        skip: [landlordId, params.userId],
+        type: 'application',
+        title: 'New Application Received',
+        message: `${params.applicantName} has submitted an application for ${propertyAddress}`,
+        data: {
+          applicationId: data.id,
+          applicantName: params.applicantName,
+          applicantEmail: params.applicantEmail,
+          propertyId: params.propertyId,
+          propertyAddress: propertyAddress,
+        },
+        push: {
+          title: 'New Application Received',
+          body: `${params.applicantName} applied for ${propertyAddress}`,
+          data: { type: 'application', applicationId: data.id, propertyId: params.propertyId },
+        },
+      });
     } catch (notifError) {
       console.error('Error sending notification to landlord:', notifError);
       // Don't fail the application submission if notification fails
@@ -5058,11 +5515,13 @@ export async function fetchLandlordApplications(landlordId: string) {
       return [];
     }
 
-    if (!properties || properties.length === 0) {
+    // Property managers: add the properties they manage (none for landlords).
+    const managedIds = await fetchManagedPropertyIds(landlordId);
+    const propertyIds = [...new Set([...(properties || []).map(p => p.id), ...managedIds])];
+
+    if (propertyIds.length === 0) {
       return [];
     }
-
-    const propertyIds = properties.map(p => p.id);
 
     // Get applications for those properties
     // Note: Applications are deleted when converted to tenant, so no filtering needed
@@ -5497,6 +5956,8 @@ export async function handleInviteBasedLeaseSigning(params: {
   applicantName: string;
   propertyName: string;
   landlordName: string;
+  /** Set when the applicant already has an account: they also get an in-app notification. */
+  applicantUserId?: string | null;
 }) {
   try {
     console.log('📧 Creating tenant invitation for lease signing...');
@@ -5543,6 +6004,35 @@ export async function handleInviteBasedLeaseSigning(params: {
     if (leaseError) throw leaseError;
 
     console.log('✅ Lease status updated to sent');
+
+    // 4. Applicants who already have an account sign in the app, so tell them there too
+    //    (the email above is an account-activation link meant for people without one).
+    if (params.applicantUserId) {
+      const title = 'Your lease is ready to sign';
+      const message = `${params.landlordName} sent you the lease for ${params.propertyName}. Review and sign it in the app.`;
+      const { error: notifError } = await supabase.from('notifications').insert({
+        user_id: params.applicantUserId,
+        type: 'lease_received',
+        title,
+        message,
+        data: {
+          leaseId: params.leaseId,
+          applicationId: params.applicationId,
+          propertyId: params.propertyId,
+        },
+        created_at: new Date().toISOString(),
+      });
+      if (notifError) {
+        console.error('⚠️ Could not create lease notification for applicant:', notifError);
+      }
+      await triggerPushNotification({
+        userId: params.applicantUserId,
+        title,
+        body: message,
+        // usePushNotifications routes on `type`: lease_received -> /tenant-lease-detail?id=
+        data: { type: 'lease_received', leaseId: params.leaseId },
+      });
+    }
 
     return {
       success: true,
